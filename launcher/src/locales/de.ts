@@ -832,6 +832,7 @@ export default {
   "Start": "Start",
   "Starting PowerShell": "PowerShell wird gestartet",
   "Starting update…": "Update wird gestartet…",
+  "Start the game when shader preparation finishes": "Spiel nach Abschluss der Shader-Vorbereitung starten",
   "Starting…": "Wird gestartet…",
   "Startup": "Start",
   "Stick Look Sensitivity": "Blickempfindlichkeit des Sticks",

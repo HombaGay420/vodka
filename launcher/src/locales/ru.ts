@@ -1022,6 +1022,7 @@ export default {
   "Starting PowerShell": "Запуск PowerShell",
   "Starting update…": "Запуск обновления…",
   "Starting vodka.exe": "Запуск vodka.exe",
+  "Start the game when shader preparation finishes": "Запустить игру после подготовки шейдеров",
   "Starting…": "Запуск…",
   "Startup": "Запуск",
   "Stick Look Sensitivity": "Чувствительность обзора стиком",

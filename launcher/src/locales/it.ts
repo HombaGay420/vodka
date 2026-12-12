@@ -832,6 +832,7 @@ export default {
   "Start": "Avvia",
   "Starting PowerShell": "Avvio di PowerShell",
   "Starting update…": "Avvio aggiornamento…",
+  "Start the game when shader preparation finishes": "Avvia il gioco al termine della preparazione degli shader",
   "Starting…": "Avvio…",
   "Startup": "Avvio",
   "Stick Look Sensitivity": "Sensibilità della visuale con levetta",
