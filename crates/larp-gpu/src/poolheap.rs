@@ -392,10 +392,14 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
     if !crate::cardmem::share_pool() {
         return None;
     }
+    let placement = crate::regions::pool_placements();
     let mut g = state();
     let s = g.as_mut()?;
-    // Sample under STATE so a delayed call cannot retire a newer layout.
-    let placement = crate::regions::pool_placements();
+    // The address lookup preceded STATE. If another placement arrived while
+    // we waited, the original range can no longer identify this reservation.
+    let (range, placement) = current_reservation(range, placement, crate::regions::pool_placements(), || {
+        crate::regions::pool_range_of(address)
+    })?;
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
         // The layouts of placements before this one go, and of reservations
         // the title freed: their heaps stay with what is still placed in
@@ -405,7 +409,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
         s.retain_layouts(placement, &live, frame);
         RESET_AFTER.store(s.reset.after, Release);
         s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
-        if s.refused.contains(&(range.0, range.1, placement)) {
+        if !live.contains(&range) || s.refused.contains(&(range.0, range.1, placement)) {
             return None;
         }
         match lay_out(&s.members, range, placement) {
@@ -563,6 +567,26 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
     } else {
         1
     }
+}
+
+fn current_reservation(
+    range: (usize, usize),
+    observed: u64,
+    current: u64,
+    lookup: impl FnOnce() -> Option<(usize, usize)>,
+) -> Option<((usize, usize), u64)> {
+    let range = if observed == current { range } else { lookup()? };
+    Some((range, current))
+}
+
+#[test]
+fn waiting_for_pool_state_revalidates_only_a_changed_placement() {
+    let old = (0x10000, 0x30000);
+    let new = (0x10000, 0x20000);
+    assert_eq!(current_reservation(old, 4, 4, || panic!("duplicate lookup")), Some((old, 4)));
+    assert_eq!(current_reservation(old, 4, 5, || Some(new)), Some((new, 5)));
+    assert_eq!(current_reservation(old, 4, 5, || Some(old)), Some((old, 5)));
+    assert_eq!(current_reservation(old, 4, 5, || None), None);
 }
 
 /// The layout of reservation `range`, the pool's `placement`th, for
