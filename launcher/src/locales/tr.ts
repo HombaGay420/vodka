@@ -803,7 +803,7 @@ export default {
   "Only used with an extra sprint key.": "Yalnızca ek bir depar tuşuyla kullanılır.",
   "Could not load previous versions. Check your connection and try again.": "Önceki sürümler yüklenemedi. Bağlantınızı kontrol edip tekrar deneyin.",
   "Shader preparation": "Shader hazırlığı",
-  "Shader preparation finished": "Shader hazırlığı tamamlandı",
+  "Last shader preparation": "Son shader hazırlığı",
   "Shader preparation incomplete": "Shader hazırlığı tamamlanmadı",
   "Shader preparation progress": "Shader hazırlama ilerlemesi",
   "Shader replacements": "Alternatif shader dosyaları",

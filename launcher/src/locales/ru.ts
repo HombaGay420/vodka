@@ -986,7 +986,7 @@ export default {
   "Could not load previous versions. Check your connection and try again.": "Не удалось загрузить список прошлых версий. Проверьте подключение и повторите попытку.",
   "Shader preparation": "Подготовка шейдеров",
   "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps.": "Подготовка шейдеров прервана (0xC0000005). Нажмите «Подготовить шейдеры», чтобы продолжить с сохранённого места. При повторном сбое обновите драйвер видеокарты, доверьте размер файла подкачки Windows и закройте программы, расходующие много памяти.",
-  "Shader preparation finished": "Подготовка шейдеров завершена",
+  "Last shader preparation": "Последняя подготовка шейдеров",
   "Shader preparation incomplete": "Подготовка шейдеров не завершена",
   "Shader preparation progress": "Прогресс в подготовке шейдеров",
   "Shader replacements": "Замены шейдеров",

@@ -803,7 +803,7 @@ export default {
   "Only used with an extra sprint key.": "يُستخدم فقط مع مفتاح إضافي للركض السريع.",
   "Could not load previous versions. Check your connection and try again.": "تعذّر تحميل الإصدارات السابقة. تحقّق من اتصالك وحاول مجددًا.",
   "Shader preparation": "تجهيز المظللات",
-  "Shader preparation finished": "اكتمل تجهيز المظللات",
+  "Last shader preparation": "آخر تجهيز للمظللات",
   "Shader preparation incomplete": "لم يكتمل تجهيز المظللات",
   "Shader preparation progress": "تقدّم تجهيز المظللات",
   "Shader replacements": "المظللات البديلة",

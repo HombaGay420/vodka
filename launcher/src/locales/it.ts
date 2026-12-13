@@ -803,7 +803,7 @@ export default {
   "Only used with an extra sprint key.": "Solo con un tasto aggiuntivo per lo scatto.",
   "Could not load previous versions. Check your connection and try again.": "Impossibile caricare le versioni precedenti. Controlla la connessione e riprova.",
   "Shader preparation": "Preparazione shader",
-  "Shader preparation finished": "Preparazione shader completata",
+  "Last shader preparation": "Ultima preparazione degli shader",
   "Shader preparation incomplete": "Preparazione shader incompleta",
   "Shader preparation progress": "Avanzamento preparazione shader",
   "Shader replacements": "Shader sostitutivi",

@@ -970,7 +970,7 @@ export default {
   "Only used with an extra sprint key.": "僅在設定額外衝刺鍵後生效。",
   "Could not load previous versions. Check your connection and try again.": "無法載入歷史版本。請檢查網路連線後再試一次。",
   "Shader preparation": "著色器準備",
-  "Shader preparation finished": "著色器準備完成",
+  "Last shader preparation": "上次著色器準備",
   "Shader preparation incomplete": "著色器準備尚未完成",
   "Shader preparation progress": "著色器準備進度",
   "Shader replacements": "著色器替換",

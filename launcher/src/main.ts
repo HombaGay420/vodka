@@ -204,7 +204,8 @@ let lookKeysOpen = false
 
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
 let shaderStats = new ShaderStats()
-let shaderResult: { interrupted: boolean } | undefined
+type ShaderPreparation = Pick<LaunchOptions, 'prepareMode'> & { paths: Paths }
+let shaderRun: { input: ShaderPreparation; result?: { stats: ShaderStats; interrupted: boolean } } | undefined
 
 /* ============================================================================
  * Utilities
@@ -713,10 +714,7 @@ function scheduleColorSave(): void {
 
 function resetLiveMetrics(kind: ProcessKind): void {
   telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
-  if (kind === 'shaders') {
-    shaderStats = new ShaderStats()
-    shaderResult = undefined
-  }
+  if (kind === 'shaders') shaderStats = new ShaderStats()
 }
 
 function ingestLogMetrics(line: LogLine): void {
@@ -725,8 +723,7 @@ function ingestLogMetrics(line: LogLine): void {
     updateHeroLiveReadout()
     updateTopbarLiveChip()
   }
-  if (process?.kind === 'shaders' && shaderStats.ingest(text)) updateShaderDrawer()
-
+  if (process?.active && process.kind === 'shaders' && shaderStats.ingest(text)) updateShaderDrawer()
 }
 
 /* ============================================================================
@@ -1076,11 +1073,13 @@ function updateHeroLiveReadout(): void {
 }
 
 function updateShaderDrawer(): void {
+  if (shaderRun && !matchesShaderRun(shaderRun.input)) shaderRun = undefined
   const result = el('shader-result')
   const summary = el('shader-result-text')
   if (result && summary) {
-    result.hidden = !shaderResult || !!process?.active
-    if (shaderResult) summary.textContent = shaderStats.summary(shaderResult.interrupted, t, getLanguage())
+    const last = process?.active ? undefined : shaderRun?.result
+    result.hidden = !last
+    summary.textContent = last ? last.stats.summary(last.interrupted, t, getLanguage()) : ''
   }
   const drawer = el('shader-drawer')
   if (!drawer) return
@@ -3239,10 +3238,21 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
   if (revision === updateRevision && typeof chosen === 'string') await changePath(key, chosen)
 }
 
+// Only the paths and options that affect preparation belong here.
+function matchesShaderRun(input: ShaderPreparation): boolean {
+  const { paths, launch } = config
+  return pathsReady('shaders', pathStates) && (!paths.shaderReplace || pathStates.shaderReplace.state === 'ok') &&
+    (!cacheEdit || cacheEdit.value.trim() === paths.cacheDir) &&
+    input.paths.gameDir === paths.gameDir && input.paths.larpExe === paths.larpExe &&
+    input.paths.cacheDir === paths.cacheDir && input.paths.shaderReplace === paths.shaderReplace &&
+    input.prepareMode === launch.prepareMode
+}
+
 async function launchProcess(kind: ProcessKind): Promise<void> {
   if (isBusyProcess() || runtimeBusy || modsBusy || updateInstalling) return
   if (!pathsReady(kind, pathStates)) return
   starting = true
+  if (kind === 'shaders') shaderRun = undefined
   resetLiveMetrics(kind)
   updateChrome()
   setNotice()
@@ -3261,8 +3271,12 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
     await flushPendingWrites()
     if (needsCache && edit !== cacheEdit) return
     if (revision !== updateRevision || updateInstalling || !pathsReady(kind, pathStates)) return
+    if (kind === 'shaders') {
+      shaderRun = { input: { paths: { ...config.paths }, prepareMode: config.launch.prepareMode } }
+    }
     await invoke<void>('start_process', { config, kind, changes: {} })
   } catch (error) {
+    if (kind === 'shaders') shaderRun = undefined
     telemetry.startedAt = null
     setNotice(error, true)
   } finally {
@@ -3646,6 +3660,7 @@ async function applySetupFix(id: string): Promise<boolean> {
     } else if (id === 'driver') {
       await invoke<void>('open_link', { name: 'nvidia-driver' })
     } else {
+      if (id === 'shaders') shaderRun = undefined
       setupResults[id] = await invoke<string>('pc_fix', { config, id })
     }
     return true
@@ -3836,7 +3851,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await changeMods(() => chooseModFolder(name === 'mods-clear'))
       break
     case 'dismiss-shader-result':
-      shaderResult = undefined
+      shaderRun = undefined
       updateShaderDrawer()
       break
     case 'dismiss-notice':
@@ -3986,7 +4001,16 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         if (cacheEdit || revision !== updateRevision || updateInstalling) return
       }
       if (triggerBtn?.isConnected === false) return
-      await invoke<void>('open_cache', { path: config.paths.cacheDir })
+      const path = config.paths.cacheDir
+      try {
+        await invoke<void>('open_cache', { path })
+      } catch (error) {
+        if (shaderRun?.input.paths.cacheDir === path) {
+          shaderRun = undefined
+          updateChrome()
+        }
+        throw error
+      }
       break
     }
     case 'open-logs':
@@ -4869,6 +4893,30 @@ async function changeLanguage(value: string): Promise<void> {
   void saveConfig().catch(() => { /* saveConfig already reports errors. */ })
 }
 
+function handleProcessStatus(payload: ProcessStatus): void {
+  const wasActive = !!process?.active
+  const wasPreparing = wasActive && process?.kind === 'shaders'
+  process = payload
+  if (tab === 'Mods' && wasActive !== process.active) renderPane()
+  if (process.active && !wasActive) resetLiveMetrics(process.kind)
+  if (!process.active) {
+    const interrupted = process.cancelled || process.failed
+    stopping = false
+    if (wasPreparing && process.kind === 'shaders' && shaderRun) {
+      shaderRun.result = { stats: shaderStats, interrupted }
+    }
+    telemetry.startedAt = null
+    if (process.failed && process.message) {
+      const refined = refineFailureNotice(process)
+      setNotice(refined.text, true, refined.actions)
+    } else if (process.kind !== 'shaders' || interrupted) {
+      setNotice(process.message, process.failed)
+    }
+    if (process.kind === 'play') void refreshSettings()
+  }
+  updateChrome()
+}
+
 async function main(): Promise<void> {
   boot = await invoke<Bootstrap>('bootstrap')
   config = boot.config
@@ -4877,25 +4925,7 @@ async function main(): Promise<void> {
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
 
   await Promise.all([
-    listen<ProcessStatus>('process-status', ({ payload }) => {
-      const wasActive = !!process?.active
-      process = payload
-      if (tab === 'Mods' && wasActive !== process.active) renderPane()
-      if (process.active && !wasActive) resetLiveMetrics(process.kind)
-      if (!process.active) {
-        stopping = false
-        if (process.kind === 'shaders') shaderResult = { interrupted: process.cancelled || process.failed }
-        telemetry.startedAt = null
-        if (process.failed && process.message) {
-          const refined = refineFailureNotice(process)
-          setNotice(refined.text, true, refined.actions)
-        } else {
-          setNotice(process.message, process.failed)
-        }
-        if (process.kind === 'play') void refreshSettings()
-      }
-      updateChrome()
-    }),
+    listen<ProcessStatus>('process-status', ({ payload }) => handleProcessStatus(payload)),
     listen<LogLine[]>('process-log', ({ payload }) => {
       const ts = formatTimestamp()
       const currentKind = process?.kind

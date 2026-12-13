@@ -803,7 +803,7 @@ export default {
   "Only used with an extra sprint key.": "Tylko z dodatkowym klawiszem sprintu.",
   "Could not load previous versions. Check your connection and try again.": "Nie udało się wczytać poprzednich wersji. Sprawdź połączenie i spróbuj ponownie.",
   "Shader preparation": "Przygotowanie shaderów",
-  "Shader preparation finished": "Ukończono przygotowywanie shaderów",
+  "Last shader preparation": "Ostatnie przygotowanie shaderów",
   "Shader preparation incomplete": "Nie ukończono przygotowywania shaderów",
   "Shader preparation progress": "Postęp przygotowywania shaderów",
   "Shader replacements": "Zamienniki shaderów",

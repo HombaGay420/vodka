@@ -979,7 +979,7 @@ export default {
   "Could not load previous versions. Check your connection and try again.": "Impossible de charger les versions précédentes. Vérifiez votre connexion et réessayez.",
   "Shader preparation": "Préparation des shaders",
   "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps.": "La préparation des shaders a planté (0xC0000005). Cliquez à nouveau sur « Préparer les shaders » : les shaders terminés sont conservés et l’opération reprend là où elle s’est arrêtée. Si le plantage se reproduit, mettez à jour le pilote graphique, réglez le fichier de pagination Windows sur « Géré par le système » et fermez les autres applications gourmandes.",
-  "Shader preparation finished": "Préparation des shaders terminée",
+  "Last shader preparation": "Dernière préparation des shaders",
   "Shader preparation incomplete": "Préparation des shaders incomplète",
   "Shader preparation progress": "Progression de la préparation des shaders",
   "Shader replacements": "Remplacements de shaders",

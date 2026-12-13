@@ -944,7 +944,7 @@ export default {
   "Only used with an extra sprint key.": "仅在设置额外冲刺键后生效。",
   "Could not load previous versions. Check your connection and try again.": "无法加载历史版本。请检查网络连接后重试。",
   "Shader preparation": "着色器准备",
-  "Shader preparation finished": "着色器准备完成",
+  "Last shader preparation": "上次着色器准备",
   "Shader preparation incomplete": "着色器准备未完成",
   "Shader preparation progress": "着色器准备进度",
   "Shader replacements": "着色器替换",

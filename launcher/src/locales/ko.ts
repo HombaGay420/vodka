@@ -956,7 +956,7 @@ export default {
   "Only used with an extra sprint key.": "전력 질주 키를 추가한 경우에만 사용합니다.",
   "Could not load previous versions. Check your connection and try again.": "이전 버전 목록을 불러올 수 없습니다. 연결을 확인하고 다시 시도하세요.",
   "Shader preparation": "셰이더 준비",
-  "Shader preparation finished": "셰이더 준비 완료",
+  "Last shader preparation": "마지막 셰이더 준비",
   "Shader preparation incomplete": "셰이더 준비 미완료",
   "Shader preparation progress": "셰이더 준비 진행률",
   "Shader replacements": "셰이더 교체 파일",
