@@ -86,25 +86,42 @@ fn recorded(window: u64) -> Option<u64> {
 // Keep the common case read-only. The swap still arbitrates a racing first check.
 fn claim_file_check(checked: &std::sync::atomic::AtomicU64, frame: u64) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    checked.load(Relaxed) != frame && checked.swap(frame, Relaxed) != frame
+    claim_if_new(checked.load(Relaxed), frame, || checked.swap(frame, Relaxed))
 }
 
-#[test]
-fn same_frame_claims_one_file_check_across_recorders() {
-    use std::sync::{Barrier, atomic::AtomicU64};
-    let checked = AtomicU64::new(u64::MAX);
-    let start = Barrier::new(4);
-    std::thread::scope(|scope| {
-        let workers = std::array::from_fn::<_, 4, _>(|_| scope.spawn(|| {
-            start.wait();
-            claim_file_check(&checked, 42)
-        }));
-        let won = workers.map(|worker| worker.join().unwrap());
-        assert_eq!(won.into_iter().filter(|&first| first).count(), 1);
-    });
-    assert!(!claim_file_check(&checked, 42));
-    assert!(claim_file_check(&checked, 43));
-    assert!(!claim_file_check(&checked, 43));
+#[inline]
+fn claim_if_new(observed: u64, frame: u64, swap: impl FnOnce() -> u64) -> bool {
+    observed != frame && swap() != frame
+}
+
+#[cfg(test)]
+mod file_check_tests {
+    use super::{claim_file_check, claim_if_new};
+
+    #[test]
+    fn repeated_frame_never_attempts_the_write() {
+        assert!(!claim_if_new(42, 42, || panic!("already checked")));
+        assert!(!claim_if_new(41, 42, || 42)); // another recorder won
+        assert!(claim_if_new(41, 42, || 41));
+    }
+
+    #[test]
+    fn same_frame_claims_one_file_check_across_recorders() {
+        use std::sync::{Barrier, atomic::AtomicU64};
+        let checked = AtomicU64::new(u64::MAX);
+        let start = Barrier::new(4);
+        std::thread::scope(|scope| {
+            let workers = std::array::from_fn::<_, 4, _>(|_| scope.spawn(|| {
+                start.wait();
+                claim_file_check(&checked, 42)
+            }));
+            let won = workers.map(|worker| worker.join().unwrap());
+            assert_eq!(won.into_iter().filter(|&first| first).count(), 1);
+        });
+        assert!(!claim_file_check(&checked, 42));
+        assert!(claim_file_check(&checked, 43));
+        assert!(!claim_file_check(&checked, 43));
+    }
 }
 
 /// Frames listed in `LARP_CAPTURE_FRAMES` (comma-separated): saved
