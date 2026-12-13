@@ -5767,6 +5767,7 @@ mod filled_tests {
         assert!(layout.thick);
         assert_eq!(layout.first_tail_mip, 2);
         if layout.slices == 1 {
+            assert_eq!(layout.bytes_from(1), layout.size);
             // Before #991 the whole volume is one chain. Check that real
             // read, then model two slab chains for the run probes only.
             assert!(runs(&layout, 1).unwrap().iter().eq([(0, layout.size)]));
@@ -5806,6 +5807,8 @@ mod filled_tests {
         assert_eq!(merged, [(0, 24), (64, 24), (128, 16)]);
         assert_eq!(merged.as_ptr(), original);
         assert!(union(Vec::new()).is_empty());
+        // A contained read cannot shrink the previous run before the next overlap.
+        assert_eq!(union(vec![(0, 64), (8, 4), (60, 8)]), [(0, 68)]);
     }
 
     #[test]
