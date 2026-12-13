@@ -1306,6 +1306,23 @@ mod tests {
     }
 
     #[test]
+    fn smaller_hud_targets_use_the_same_dimensions_in_storage_and_viewport_checks() {
+        let at = 0x1000_0000;
+        for (res, scale, w, h) in [
+            ((3440, 1440), 2.0, 2580u32, 1080u32),
+            ((5120, 2160), 1.25, 4096, 1728),
+        ] {
+            let o = crate::options::Options { res: Some(res), hud_scale: Some(scale), ..Default::default() };
+            let plan = super::memory_only(&o, Some(at), None);
+            let code = &plan.iter().find(|p| p.0 == at).expect("HUD allocation").2;
+            assert_eq!(code[0x20..0x24], w.to_le_bytes());
+            assert_eq!(code[0x24..0x28], h.to_le_bytes());
+            let viewport = [(w as f32).to_le_bytes(), (h as f32).to_le_bytes()].concat();
+            assert!(code.windows(8).any(|bytes| bytes == viewport.as_slice()));
+        }
+    }
+
+    #[test]
     fn menu_cave_scale_follows_the_hud_factor() {
         let has = |c: &[u8], k: f32| c.windows(4).any(|w| w == k.to_le_bytes());
         let (a, b) = (super::menu_cave(3440, 1440, 1.5, 1), super::menu_cave(3440, 1440, 1.25, 1));
