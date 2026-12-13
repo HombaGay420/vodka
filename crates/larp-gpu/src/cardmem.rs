@@ -518,6 +518,13 @@ fn texture_heap_room() -> u64 {
     })
 }
 
+// Reporting is optional. If another tick has the lock, retain the
+// accumulated samples for the next report without delaying this frame.
+fn take_budget_window(pressure: &Mutex<(Pressure, u64, BudgetWindow)>) -> Option<BudgetWindow> {
+    let mut guard = pressure.try_lock().ok()?;
+    Some(std::mem::replace(&mut guard.2, BudgetWindow::EMPTY))
+}
+
 /// Frames between two [`summary`] lines (about half a minute at 30).
 const SUMMARY_FRAMES: u64 = 900;
 
@@ -529,10 +536,7 @@ const SUMMARY_FRAMES: u64 = 900;
 fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
     let mb = |b: u64| b >> 20;
     let Some(f) = figures() else { return };
-    let interval = {
-        let mut pressure = PRESSURE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::mem::replace(&mut pressure.2, BudgetWindow::EMPTY)
-    };
+    let Some(interval) = take_budget_window(&PRESSURE) else { return };
     let (heaps, taken) = crate::texheap::blocks()
         .zip(crate::texheap::bytes())
         .map_or((0, 0), |([_, pooled, all], [_, taken])| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
@@ -818,6 +822,20 @@ mod tests {
         let f = Figures { used: upscaled, ..f };
         assert_eq!(placement_room_since(f, 0, true), 0);
         assert!(placement_room_since(f, 0, false) >= UPSCALER_ROOM);
+    }
+
+    #[test]
+    fn busy_summary_retains_the_interval_until_it_can_be_taken_once() {
+        let pressure = Mutex::new((Pressure::NEW, 17, BudgetWindow::EMPTY));
+        let mut guard = pressure.lock().unwrap();
+        guard.2.observe(None, 4);
+        assert!(take_budget_window(&pressure).is_none());
+        guard.2.observe(Some(Figures { budget: 8 << 30, system: 8 << 30, used: 7 << 30 }), 2);
+        drop(guard);
+        let interval = take_budget_window(&pressure).unwrap();
+        assert_eq!((interval.samples, interval.refused), (1, 6));
+        assert_eq!(take_budget_window(&pressure), Some(BudgetWindow::EMPTY));
+        assert_eq!(pressure.lock().unwrap().1, 17);
     }
 
     #[test]
