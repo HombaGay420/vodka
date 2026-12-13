@@ -407,6 +407,7 @@ function dlssFgStackState(): {
 
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): { disabled: boolean; offHint?: string } {
+  if (key === 'mipBias' && config.launch.autoMipBias) return { disabled: true }
   if (config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsLightbar'].includes(key)) {
     return { disabled: true }
   }
@@ -3447,6 +3448,7 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
 }
 
 function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: keyof LaunchOptions): void {
+  if (key === 'mipBias' && config.launch.autoMipBias) return
   if (!target.reportValidity()) return
   const field = launchFields.find(f => f.key === key)
   let value: string | boolean | number | null = target.value
