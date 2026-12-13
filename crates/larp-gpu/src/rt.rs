@@ -3100,6 +3100,31 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+#[test]
+fn every_byte_alignment_preserves_build_and_triangle_addresses() {
+    // A byte array has no guaranteed alignment. Sweep all eight start
+    // offsets so the test always covers both aligned and unaligned reads.
+    let mut bytes = [0u8; 7 + 24 + 56];
+    for offset in 0..8 {
+        bytes.fill(0);
+        let (input, triangle) = bytes[offset..].split_at_mut(24);
+        input[0..4].copy_from_slice(&1u32.to_le_bytes());
+        input[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let vb = 0x1234_5678_89ab_cdefu64;
+        triangle[20..24].copy_from_slice(&16u32.to_le_bytes());
+        triangle[28..32].copy_from_slice(&3u32.to_le_bytes());
+        triangle[40..48].copy_from_slice(&vb.to_le_bytes());
+        triangle[48..56].copy_from_slice(&8u64.to_le_bytes());
+        let address = triangle.as_ptr() as u64;
+        input[16..24].copy_from_slice(&address.to_le_bytes());
+        let h = header(input.as_ptr() as u64).unwrap();
+        assert!(!h.top);
+        assert_eq!((h.count, h.descs), (1, address));
+        let d = describe(h.descs, 512).unwrap();
+        assert_eq!((d.vertices, d.vb, d.stride), (3, vb, 8), "offset {offset}");
+    }
+}
+
 /// Keep the traversal preference consistent between sizing, builds and updates.
 /// Default promotes TLAS (`top`) only: forcing `PREFER_FAST_TRACE` on static BLASes
 /// inflates their size by ~1.47x on NVIDIA, causing BLAS copies into the title's fixed
