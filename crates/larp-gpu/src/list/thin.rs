@@ -906,10 +906,20 @@ thread_local! {
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+// Size the worker pool and its table shards from the same observation,
+// even if their first callers have different thread affinity masks.
 fn threads() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(configured_threads)
+}
+
+fn configured_threads() -> usize {
     let setting = std::env::var("LARP_THIN_THREADS").ok();
     let logical = std::thread::available_parallelism().ok().map(|n| n.get());
-    translator_count(setting.as_deref(), logical, |n| !fast_cores() && crate::cpucores::tune(n))
+    translator_count(setting.as_deref(), logical, |n| {
+        let cores = std::env::var("LARP_THIN_CORES").ok();
+        !cores.as_deref().is_some_and(requests_fast_cores) && crate::cpucores::tune(n)
+    })
 }
 
 fn translator_count(setting: Option<&str>, logical: Option<usize>, tune: impl FnOnce(usize) -> bool) -> usize {
@@ -928,22 +938,20 @@ fn translator_count(setting: Option<&str>, logical: Option<usize>, tune: impl Fn
     (logical.unwrap_or(8) / 2).clamp(2, 8)
 }
 
-fn fast_cores() -> bool {
-    matches!(
-        std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
-        Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
-    )
+fn requests_fast_cores(value: &str) -> bool {
+    matches!(value.trim(), "1" | "fast" | "pcores" | "FAST" | "PCORES")
 }
 
 fn start() {
-    // Share the sizing decision with the table locks even if the threads
-    // that initialize the two have different affinity masks.
-    let n = lanes() - 1;
+    let n = threads();
     let boost_prio = !matches!(
         std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
         Some("0" | "normal" | "off" | "NORMAL" | "OFF")
     );
-    let fast_cores = fast_cores();
+    let fast_cores = matches!(
+        std::env::var("LARP_THIN_CORES").as_deref(),
+        Ok(value) if requests_fast_cores(value)
+    );
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
@@ -1248,8 +1256,7 @@ static LOCKS: [[Shard; SHARDS]; TABLES] = [const { [const { Shard(std::sync::RwL
 /// The locks a table has in use: one for each translating thread and one for
 /// the others.
 fn lanes() -> usize {
-    static LANES: OnceLock<usize> = OnceLock::new();
-    *LANES.get_or_init(|| threads().min(MOST_THREADS) + 1)
+    threads() + 1
 }
 
 thread_local! {
@@ -2041,6 +2048,18 @@ const MINE: [(usize, *const ()); 56] = [
 #[cfg(test)]
 mod scheduler_tests {
     use super::*;
+
+    #[test]
+    fn fast_core_aliases_and_table_shards_follow_worker_configuration() {
+        for setting in ["1", " fast ", "pcores", "FAST", "PCORES"] {
+            assert!(requests_fast_cores(setting));
+        }
+        for setting in ["", "0", "normal", "all", "off"] {
+            assert!(!requests_fast_cores(setting));
+        }
+        assert!((1..=MOST_THREADS).contains(&threads()));
+        assert_eq!(lanes(), threads() + 1);
+    }
 
     #[test]
     fn translator_sizing_keeps_overrides_and_unknown_cpu_fallback() {
