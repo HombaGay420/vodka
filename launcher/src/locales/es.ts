@@ -894,6 +894,7 @@ export default {
   "The change was not made (administrator approval canceled or failed).": "No se realizó el cambio. Se canceló la autorización de administrador o se produjo un error.",
   "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.": "La memoria reservada para shaders del controlador tiene el valor predeterminado de 512 MB. En tarjetas de 8 GB, la GPU puede reiniciarse con el error 0x887A0005.",
   "The files the game checks at start are there.": "Están presentes los archivos que el juego comprueba al iniciarse.",
+  "An access violation in the NVIDIA driver (nvwgf2umx.dll, 0xC0000005) preceded the game breakpoint (0x80000003). Include launcher.log in your report.": "Antes del punto de interrupción del juego (0x80000003) se produjo una infracción de acceso en el controlador de NVIDIA (nvwgf2umx.dll, 0xC0000005). Adjunta launcher.log a tu informe.",
   "The game could not read packs.rpf. Verify your game files and try again.": "El juego no pudo leer packs.rpf. Verifica los archivos del juego y vuelve a intentarlo.",
   "The shader-replace folder has no VODKA shader files. Re-extract shader-replace from vodka-win64.zip.": "La carpeta shader-replace no contiene shaders de VODKA. Vuelve a extraer shader-replace de vodka-win64.zip.",
   "This PC has more than one GPU. Windows may run the game on the integrated one (very slow, or 0xC0000409 crashes).": "Este PC tiene varias GPU. Windows podría ejecutar el juego con la integrada, lo que puede causar mucha lentitud o cierres con el error 0xC0000409.",
