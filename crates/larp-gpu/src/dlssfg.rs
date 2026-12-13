@@ -851,6 +851,28 @@ fn projection_matches(near: f64, far: f64, fov: f64, planes: [f32; 2], dispatch_
     close(near, f64::from(a.min(b))) && close(far, f64::from(a.max(b))) && close(fov, f64::from(dispatch_fov))
 }
 
+#[cfg(test)]
+mod projection_tests {
+    #[test]
+    fn frame_generation_checks_raw_dispatch_planes_and_fov_before_matching() {
+        use super::projection_matches;
+
+        let matches = |planes, fov| projection_matches(0.1, 1000.0, 1.0, planes, fov);
+        assert!(matches([0.1, 1000.0], 1.0));
+        assert!(matches([1000.0, 0.1], 1.0005)); // inverted depth, within tolerance
+        assert!(!matches([0.1, 1000.0], 1.01));
+        assert!(!matches([0.1, 1200.0], 1.0));
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert!(!matches([bad, 1000.0], 1.0));
+            assert!(!matches([0.1, bad], 1.0));
+            assert!(!matches([1000.0, 0.1], bad));
+        }
+        // With near and far close together, sorting first could turn
+        // one finite plane and a NaN into two apparent matches.
+        assert!(!projection_matches(1.0, 1.0005, 1.0, [1.0, f32::NAN], 1.0));
+    }
+}
+
 impl View {
     /// From the title's camera, if it is one: finite, its axes of length
     /// one and at right angles, and its projection the one the dispatch
@@ -2214,25 +2236,6 @@ mod tests {
             history = recent_presents(history, continuous_interval(&skip, reset), Some((0, count, 3)));
             assert_eq!(history, expected);
         }
-    }
-
-    #[test]
-    fn frame_generation_checks_raw_dispatch_planes_and_fov_before_matching() {
-        use super::projection_matches;
-
-        let matches = |planes, fov| projection_matches(0.1, 1000.0, 1.0, planes, fov);
-        assert!(matches([0.1, 1000.0], 1.0));
-        assert!(matches([1000.0, 0.1], 1.0005)); // inverted depth, within tolerance
-        assert!(!matches([0.1, 1000.0], 1.01));
-        assert!(!matches([0.1, 1200.0], 1.0));
-        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
-            assert!(!matches([bad, 1000.0], 1.0));
-            assert!(!matches([0.1, bad], 1.0));
-            assert!(!matches([1000.0, 0.1], bad));
-        }
-        // With near and far close together, sorting first could turn
-        // one finite plane and a NaN into two apparent matches.
-        assert!(!projection_matches(1.0, 1.0005, 1.0, [1.0, f32::NAN], 1.0));
     }
 
     #[test]
