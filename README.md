@@ -206,13 +206,13 @@ For a repeatable GPU crash, enable **Settings → Advanced → GPU crash details
 
 Keep the shader cache when updating. The first launch can take longer while VODKA refreshes the pipeline manifest. It loads previously used pipelines and shadow casters while there is enough free RAM and Windows commit space.
 
+The log reports frame intervals of 65 ms or more after startup. Search for `hitch: frame interval` and `DLSS frame generation: paused`. Times are in milliseconds. The preparation, wait and presentation counters can overlap, so adding them can overstate the delay.
+
 If the game is on a hard drive and you have some free SSD space, leave the game folder in place. In **Settings → Game & Paths → Shader Cache Directory**, select a dedicated folder on the SSD. This also puts the decoded texture store in its `dstorage` subfolder. Command-line users can set `LARP_CACHE_DIR` to the same folder.
 
 Use **Settings → Advanced → DirectStorage Cache Cap** to limit new texture data on disk. The default is 256 GiB. Choose a cap that leaves room for shaders, pipelines and other files. Lowering it does not shrink existing files. **Texture cache** sets a separate limit in video memory.
 
 The first visit still reads the game archives. Drive the same route twice and compare the `hitch: frame interval` lines. Repeat visits can reuse decoded BCPack textures. A new cache folder starts cold, and a change to the BCPack decoder automatically rebuilds the texture store as you play.
-
-The log reports frame intervals of 65 ms or more after startup. Search for `hitch: frame interval` and `DLSS frame generation: paused`. Times are in milliseconds. The preparation, wait and presentation counters can overlap, so adding them can overstate the delay.
 
 Each hitch report shows the time and volume of data copied from the game's memory during preparation (`copies_ms`, `copies_mb`). `copyback_ms` measures time spent comparing and copying results back, and `copyback_mb` counts the data that changed. Both pairs measure activity between consecutive presents. Worker activity can cross frame boundaries, so compare several reports from the same view before attributing a slowdown to copying or streaming.
 
@@ -223,8 +223,8 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |
 | `LARP_HOST_RAM_FLOOR_MB=768` | Skip new optional GPU copies when free system memory drops below 768 MiB. Off by default. Host copies may take more memory and run slower. |
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
-| `LARP_DSTORAGE_PRIORITY=translator` | For late road textures on a CPU-bound drive, let storage workers request the same above-normal priority as the command list translators. Worker count and placement stay unchanged. Compare texture arrival and frame times over the same drive. With `LARP_THIN_PRIORITY=normal`, or without this opt-in, storage workers stay at normal priority. Restart after changing either option. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
+| `LARP_DSTORAGE_PRIORITY=translator` | For late road textures on a CPU-bound drive, let storage workers request the same above-normal priority as the command list translators. Worker count and placement stay unchanged. Compare texture arrival and frame times over the same drive. With `LARP_THIN_PRIORITY=normal`, or without this opt-in, storage workers stay at normal priority. Restart after changing either option. |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
 | `LARP_LAZY_PIPELINES=1` | Skip replay of the full pipeline list. Compute, bake, cull and previously used graphics pipelines still load at startup. Leave Lazy Pipeline Compilation off for the smoothest first visit to a scene. |
 | `LARP_PIPELINE_BANNER=startup` | Show compilation progress only during startup. The launcher's hide option still takes precedence. |
