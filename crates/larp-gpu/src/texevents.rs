@@ -5763,9 +5763,20 @@ mod filled_tests {
             samples: 1,
             swizzle: Swizzle::SW_64KB_S,
         };
-        let layout = Layout::new(&desc).unwrap();
+        let mut layout = Layout::new(&desc).unwrap();
         assert!(layout.thick);
-        assert_eq!(layout.slices, 2);
+        assert_eq!(layout.first_tail_mip, 2);
+        if layout.slices == 1 {
+            // Before #991 the whole volume is one chain. Check that real
+            // read, then model two slab chains for the run probes only.
+            assert!(runs(&layout, 1).unwrap().iter().eq([(0, layout.size)]));
+            let slab = Layout::new(&Desc { depth: layout.block[2], ..desc }).unwrap();
+            layout.slices = desc.depth.div_ceil(layout.block[2]);
+            layout.slice_size = slab.size;
+            layout.size = u64::from(layout.slices) * layout.slice_size;
+        }
+        // Per slab: 256 KiB for mip 0, 64 KiB for mip 1 and 64 KiB for the tail.
+        assert_eq!((layout.slices, layout.slice_size, layout.size), (2, 0x60000, 0xC0000));
         let volume = [(0, layout.size)];
         for first in [1, layout.first_tail_mip, desc.mips - 1] {
             // None would cause the upload to include mip 0 as well.
