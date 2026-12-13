@@ -1072,6 +1072,16 @@ function updateHeroLiveReadout(): void {
   }
 }
 
+// Only the paths and options that affect preparation belong here.
+function matchesShaderRun(input: ShaderPreparation): boolean {
+  const { paths, launch } = config
+  return pathsReady('shaders', pathStates) && (!paths.shaderReplace || pathStates.shaderReplace.state === 'ok') &&
+    (!cacheEdit || cacheEdit.value.trim() === paths.cacheDir) &&
+    input.paths.gameDir === paths.gameDir && input.paths.larpExe === paths.larpExe &&
+    input.paths.cacheDir === paths.cacheDir && input.paths.shaderReplace === paths.shaderReplace &&
+    input.prepareMode === launch.prepareMode
+}
+
 function updateShaderDrawer(): void {
   if (shaderRun && !matchesShaderRun(shaderRun.input)) shaderRun = undefined
   const result = el('shader-result')
@@ -3238,16 +3248,6 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
   if (revision === updateRevision && typeof chosen === 'string') await changePath(key, chosen)
 }
 
-// Only the paths and options that affect preparation belong here.
-function matchesShaderRun(input: ShaderPreparation): boolean {
-  const { paths, launch } = config
-  return pathsReady('shaders', pathStates) && (!paths.shaderReplace || pathStates.shaderReplace.state === 'ok') &&
-    (!cacheEdit || cacheEdit.value.trim() === paths.cacheDir) &&
-    input.paths.gameDir === paths.gameDir && input.paths.larpExe === paths.larpExe &&
-    input.paths.cacheDir === paths.cacheDir && input.paths.shaderReplace === paths.shaderReplace &&
-    input.prepareMode === launch.prepareMode
-}
-
 async function launchProcess(kind: ProcessKind): Promise<void> {
   if (isBusyProcess() || runtimeBusy || modsBusy || updateInstalling) return
   if (!pathsReady(kind, pathStates)) return
@@ -3271,10 +3271,11 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
     await flushPendingWrites()
     if (needsCache && edit !== cacheEdit) return
     if (revision !== updateRevision || updateInstalling || !pathsReady(kind, pathStates)) return
+    const request = { config, kind, changes: {} }
     if (kind === 'shaders') {
       shaderRun = { input: { paths: { ...config.paths }, prepareMode: config.launch.prepareMode } }
     }
-    await invoke<void>('start_process', { config, kind, changes: {} })
+    await invoke<void>('start_process', request)
   } catch (error) {
     if (kind === 'shaders') shaderRun = undefined
     telemetry.startedAt = null
