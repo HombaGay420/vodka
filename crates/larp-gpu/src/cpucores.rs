@@ -21,7 +21,12 @@ pub(crate) fn tune(logical: usize) -> bool {
         return false;
     }
     let enabled = !crate::host::on_wine() && unrestricted(logical);
-    tracing::info!(logical, smt_off_tuning = enabled, "CPU pool sizing: single-threaded cores requested");
+    // Affinity is thread-specific. Recheck it for both pools, but report
+    // identical decisions only once, even when both initialize together.
+    static REPORTED: [std::sync::Once; 2] = [std::sync::Once::new(), std::sync::Once::new()];
+    REPORTED[usize::from(enabled)].call_once(|| {
+        tracing::info!(logical, smt_off_tuning = enabled, "CPU pool sizing: single-threaded cores requested");
+    });
     enabled
 }
 
@@ -129,6 +134,18 @@ mod tests {
                 ..Default::default()
             },
         })
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn live_windows_topology_rejects_an_incorrect_processor_count() {
+        use windows_sys::Win32::System::Threading::GetActiveProcessorCount;
+        // SAFETY: group zero exists on every supported Windows host.
+        let logical = unsafe { GetActiveProcessorCount(0) } as usize;
+        assert!((1..=64).contains(&logical));
+        let wrong = if logical == 64 { 63 } else { logical + 1 };
+        assert!(!super::unrestricted(wrong));
+        eprintln!("Windows logical processors={logical}, unrestricted single-thread cores={}", super::unrestricted(logical));
     }
 
     #[test]
