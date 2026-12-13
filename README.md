@@ -212,6 +212,8 @@ Each hitch report shows the time and volume of data copied from the game's memor
 
 When textures lose detail, look for `streaming pressure`. On that line, `pool_mb` and `budget_mb` describe the game's texture pool. If GPU figures are available, compare `card_mb` with `card_target_mb` and `card_budget_mb`. The target leaves headroom, so `card_over=true` can appear before GPU memory reaches its budget. A separate `card_system_budget_mb` appears when a launch setting lowers the effective budget. All these values are in MiB.
 
+For recurring hitches, compare the `card memory summary` lines before and after the affected area. Over the interval, `min_headroom_mb` shows the smallest remaining GPU budget in whole MiB, rounded down. Negative means the budget was exceeded. Of `budget_samples` valid observations, `over_target_samples` exceeded the normal target and `at_budget_samples` reached or exceeded the effective budget. `window_refused` totals streaming pool refusals over the same period. Compare the timing with hitch warnings before attributing stalls to memory.
+
 Optional environment variables for troubleshooting are listed below. Restart the game after changing one.
 
 | Variable | Effect |
