@@ -78,6 +78,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PSO_PREBIND",
     "LARP_BG_ECORES",
     "LARP_PIPELINE_BANNER",
+    "LARP_PIPELINE_WORKERS",
     "LARP_IN_WORLD_PIPELINE_WORKERS",
     "LARP_HITCH_MS",
     "LARP_RR_PREWARM_SR",
@@ -721,6 +722,19 @@ mod tests {
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
         assert_eq!(names, [&b"LARP_PRELOADX"[..], b"LARP_SHADER_REPLACE", b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
+    }
+
+    #[test]
+    fn launcher_worker_limits_reuse_the_same_warm_entries() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for limit in 1..=8 {
+            let mut changed = base.clone();
+            let setting = (OsString::from("LARP_PIPELINE_WORKERS"), OsString::from(format!("limit:{limit}")));
+            changed.env.extend(blob_env([setting].into_iter()));
+            let entries = decode(&bytes, &changed.identity()).expect("worker count only changes scheduling");
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
     }
 
     #[test]
