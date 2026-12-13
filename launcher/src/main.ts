@@ -3261,7 +3261,8 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
     await flushPendingWrites()
     if (needsCache && edit !== cacheEdit) return
     if (revision !== updateRevision || updateInstalling || !pathsReady(kind, pathStates)) return
-    await invoke<void>('start_process', { config, kind, changes: {} })
+    const request = { config, kind, changes: {} }
+    await invoke<void>('start_process', request)
   } catch (error) {
     telemetry.startedAt = null
     setNotice(error, true)
@@ -4869,6 +4870,28 @@ async function changeLanguage(value: string): Promise<void> {
   void saveConfig().catch(() => { /* saveConfig already reports errors. */ })
 }
 
+function handleProcessStatus(payload: ProcessStatus): void {
+  const wasActive = !!process?.active
+  const wasPreparing = wasActive && process?.kind === 'shaders'
+  process = payload
+  if (tab === 'Mods' && wasActive !== process.active) renderPane()
+  if (process.active && !wasActive) resetLiveMetrics(process.kind)
+  if (!process.active) {
+    const interrupted = process.cancelled || process.failed
+    stopping = false
+    if (wasPreparing && process.kind === 'shaders') shaderResult = { interrupted }
+    telemetry.startedAt = null
+    if (process.failed && process.message) {
+      const refined = refineFailureNotice(process)
+      setNotice(refined.text, true, refined.actions)
+    } else {
+      setNotice(process.message, process.failed)
+    }
+    if (process.kind === 'play') void refreshSettings()
+  }
+  updateChrome()
+}
+
 async function main(): Promise<void> {
   boot = await invoke<Bootstrap>('bootstrap')
   config = boot.config
@@ -4877,25 +4900,7 @@ async function main(): Promise<void> {
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
 
   await Promise.all([
-    listen<ProcessStatus>('process-status', ({ payload }) => {
-      const wasActive = !!process?.active
-      process = payload
-      if (tab === 'Mods' && wasActive !== process.active) renderPane()
-      if (process.active && !wasActive) resetLiveMetrics(process.kind)
-      if (!process.active) {
-        stopping = false
-        if (process.kind === 'shaders') shaderResult = { interrupted: process.cancelled || process.failed }
-        telemetry.startedAt = null
-        if (process.failed && process.message) {
-          const refined = refineFailureNotice(process)
-          setNotice(refined.text, true, refined.actions)
-        } else {
-          setNotice(process.message, process.failed)
-        }
-        if (process.kind === 'play') void refreshSettings()
-      }
-      updateChrome()
-    }),
+    listen<ProcessStatus>('process-status', ({ payload }) => handleProcessStatus(payload)),
     listen<LogLine[]>('process-log', ({ payload }) => {
       const ts = formatTimestamp()
       const currentKind = process?.kind
