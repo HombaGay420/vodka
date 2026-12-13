@@ -753,6 +753,20 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
         let out = unsafe { to.add(y * pitch) };
+        // Opaque panels have long flat spans. Resolve PQ once per run
+        // while keeping the colour cache local to this paper white.
+        if let Some(white) = pq {
+            let mut x = 0;
+            for (rgb, count) in colour_runs(row) {
+                let word = *pq_cache.entry(rgb).or_insert_with(|| crate::hdr::pq_word(rgb, white));
+                for _ in 0..count {
+                    // SAFETY: the runs partition this row, including for unaligned pitches.
+                    unsafe { out.add(4 * x).cast::<u32>().write_unaligned(word) };
+                    x += 1;
+                }
+            }
+            continue;
+        }
         for (x, &[r, g, b]) in row.iter().enumerate() {
             // SAFETY: as above; `x` is below the width.
             unsafe {
@@ -767,12 +781,7 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         .write_unaligned([b, g, r, 255]),
                     Texel::Rgb10a2 => {
                         let ten = |v: u8| u32::from(v) * 1023 / 255;
-                        let v = match pq {
-                            Some(white) => *pq_cache
-                                .entry([r, g, b])
-                                .or_insert_with(|| crate::hdr::pq_word([r, g, b], white)),
-                            None => ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30,
-                        };
+                        let v = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
                     }
                     Texel::Rgba16f => {
@@ -783,6 +792,18 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
             }
         }
     }
+}
+
+fn colour_runs(row: &[[u8; 3]]) -> impl Iterator<Item = ([u8; 3], usize)> + '_ {
+    row.chunk_by(|a, b| a == b).map(|run| (run[0], run.len()))
+}
+
+#[test]
+fn hdr_runs_preserve_edges_and_non_adjacent_colours() {
+    let a = [5, 6, 7];
+    let b = [5, 6, 8];
+    assert_eq!(colour_runs(&[]).next(), None);
+    assert_eq!(colour_runs(&[a, a, b, a, a, a]).collect::<Vec<_>>(), [(a, 2), (b, 1), (a, 3)]);
 }
 
 /// Snapshot the new panel under the same lock as its generation. Fitting,
