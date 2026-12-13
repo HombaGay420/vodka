@@ -2620,28 +2620,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn single_threaded_cores_only_change_the_automatic_general_work_cap() {
-        let never = |_: usize| -> bool { panic!("explicit cap must skip topology detection") };
-        assert_eq!(gameplay_cap(8, Some(" 1 "), never), 1);
-        assert_eq!(gameplay_cap(8, Some("0"), never), 1);
-        assert_eq!(gameplay_cap(8, Some("5"), never), 5);
-        for (n, original, tuned) in [(6, 1, 2), (8, 1, 2), (10, 1, 3), (12, 2, 3), (32, 3, 3)] {
-            assert_eq!(gameplay_cap(n, None, |_| false), original);
-            assert_eq!(gameplay_cap(n, None, |_| true), tuned);
-            assert_eq!(tuned, (n / 3).clamp(2, 3));
-        }
-        // General work still fits the manual and free-memory pool limits.
-        let manual = worker_limits(12, Some(16), Some(1), true);
-        let automatic = worker_limits(12, Some(16), None, true);
-        let limited = fit_to_free_ram(automatic, Some(PHYS_PER_WORKER));
-        for ((steady, held), expected) in [(manual, 1), (limited, 2)] {
-            let cap = gameplay_cap(12, None, |_| true);
-            let active = (0..held).filter(|&i| !leaves(i, steady, false) && Work::for_worker(i, cap, 3, false) == Work::Any);
-            assert_eq!(active.count(), expected);
-        }
-    }
-
-    #[test]
     fn amd_pipeline_exceptions_are_narrow_and_overridable() {
         assert_eq!(worker_limits(32, Some(128), None, true), (8, 8));
         assert_eq!(worker_limits(32, Some(128), None, false), (24, 24));
@@ -2948,6 +2926,28 @@ mod tests {
             assert!(queue.pause_for_memory(2, || Some((8 * GIB, COMMIT_LOW_BYTES))));
             assert!(!queue.pause_for_memory(0, || panic!("last worker cannot pause")));
             assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
+        }
+    }
+
+    #[test]
+    fn single_threaded_cores_only_change_the_automatic_general_work_cap() {
+        let never = |_: usize| -> bool { panic!("explicit cap must skip topology detection") };
+        assert_eq!(gameplay_cap(8, Some(" 1 "), never), 1);
+        assert_eq!(gameplay_cap(8, Some("0"), never), 1);
+        assert_eq!(gameplay_cap(8, Some("5"), never), 5);
+        for (n, original, tuned) in [(6, 1, 2), (8, 1, 2), (10, 1, 3), (12, 2, 3), (32, 3, 3)] {
+            assert_eq!(gameplay_cap(n, None, |_| false), original);
+            assert_eq!(gameplay_cap(n, None, |_| true), tuned);
+            assert_eq!(tuned, (n / 3).clamp(2, 3));
+        }
+        // General work still fits the manual and free-memory pool limits.
+        let manual = worker_limits(12, Some(16), Some(1), true);
+        let automatic = worker_limits(12, Some(16), None, true);
+        let limited = fit_to_free_ram(automatic, Some(PHYS_PER_WORKER));
+        for ((steady, held), expected) in [(manual, 1), (limited, 2)] {
+            let cap = gameplay_cap(12, None, |_| true);
+            let active = (0..held).filter(|&i| !leaves(i, steady, false) && Work::for_worker(i, cap, 3, false) == Work::Any);
+            assert_eq!(active.count(), expected);
         }
     }
 
