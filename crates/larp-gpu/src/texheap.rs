@@ -336,27 +336,22 @@ fn pool_blocks() -> Option<[u64; 2]> {
     Some([count, pooled])
 }
 
-/// Check the allocator's counters before taking the locks to walk every
-/// pool. Even all heaps together must have three blocks free to compact.
-pub(crate) fn fragmented(card_over: bool) -> bool {
-    let Some(totals) = bytes() else { return false };
-    fragmented_with(totals, block(), card_over, pool_blocks)
+/// Only compaction calls this. Even all heaps together must have three
+/// blocks free before it is worth walking the individual pools.
+pub(crate) fn block_usage() -> Option<[u64; 4]> {
+    compaction_usage(bytes()?, block(), pool_blocks)
 }
 
-fn fragmented_with(
+fn compaction_usage(
     [all, taken]: [u64; 2],
     block: u64,
-    card_over: bool,
     pools: impl FnOnce() -> Option<[u64; 2]>,
-) -> bool {
+) -> Option<[u64; 4]> {
     if block == 0 || all.saturating_sub(taken) < block * COMPACT_SLACK_BLOCKS {
-        return false;
+        return None;
     }
-    let Some([_, pooled]) = pools() else { return false };
-    // Heaps dedicated to one texture are full. Only count the pooled bytes
-    // when deciding whether a quarter of the space is stranded.
-    let pooled_taken = taken.saturating_sub(all.saturating_sub(pooled));
-    compaction_wanted(pooled, pooled_taken, block, card_over)
+    let [count, pooled] = pools()?;
+    Some([count, pooled, all, taken])
 }
 
 #[cfg(test)]
@@ -410,14 +405,15 @@ mod tests {
     #[test]
     fn compaction_skips_pool_walks_below_the_slack_floor() {
         let b = BLOCK_COMPACT;
-        for over in [false, true] {
-            let skip = || panic!("too little space to justify walking the pools");
-            assert!(!fragmented_with([20 * b, 17 * b + 1], b, over, skip));
-            assert!(!fragmented_with([20 * b, 21 * b], b, over, skip));
-            // Three free blocks out of twelve pooled meet both gates, even
-            // with another eight blocks' worth in dedicated heaps.
-            assert!(fragmented_with([20 * b, 17 * b], b, over, || Some([12, 12 * b])));
-            assert_eq!(fragmented_with([20 * b, 17 * b], b, over, || Some([13, 13 * b])), over);
+        let skip = || panic!("too little space to justify walking the pools");
+        assert_eq!(compaction_usage([20 * b, 17 * b + 1], b, skip), None);
+        assert_eq!(compaction_usage([20 * b, 21 * b], b, skip), None);
+        for blocks in [12, 13] {
+            let usage = compaction_usage([20 * b, 17 * b], b, || Some([blocks, blocks * b]));
+            let [_, pooled, all, taken] = usage.unwrap();
+            let pooled_taken = taken.saturating_sub(all.saturating_sub(pooled));
+            assert_eq!(compaction_wanted(pooled, pooled_taken, b, false), blocks == 12);
+            assert!(compaction_wanted(pooled, pooled_taken, b, true));
         }
     }
 

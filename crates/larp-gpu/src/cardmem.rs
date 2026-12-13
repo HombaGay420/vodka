@@ -496,18 +496,14 @@ pub(crate) fn pressure_tick(frame: u64) {
     }
     // Keep an incomplete interval if DXGI is temporarily unavailable.
     // Formatting the pool breakdown must not hold the pressure lock.
-    let report = if frame % SUMMARY_FRAMES == 0 && card.is_some() {
-        Some((p.level, std::mem::replace(window, BudgetWindow::EMPTY)))
-    } else {
-        None
-    };
+    let level = p.level;
     drop(g);
     // The pool's budget follows a new scene's demand while the card has room
     // (`crate::pager` "The elastic budget"), outside the pressure's lock.
     if let Some(f) = card {
         crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
-        if let Some((level, interval)) = report {
-            summary(level, used, budget, refused, f, interval);
+        if frame % SUMMARY_FRAMES == 0 {
+            summary(level, used, budget, refused);
         }
     }
 }
@@ -530,8 +526,13 @@ const SUMMARY_FRAMES: u64 = 900;
 /// compaction (`crate::mips` `compact`), the pool and the pressure. The
 /// figures a run on a small card is judged by.
 /// (LarpCity PR #5691.)
-fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, interval: BudgetWindow) {
+fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
     let mb = |b: u64| b >> 20;
+    let Some(f) = figures() else { return };
+    let interval = {
+        let mut pressure = PRESSURE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::replace(&mut pressure.2, BudgetWindow::EMPTY)
+    };
     let (heaps, taken) = crate::texheap::blocks()
         .zip(crate::texheap::bytes())
         .map_or((0, 0), |([_, pooled, all], [_, taken])| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
@@ -649,11 +650,16 @@ fn upscaler_on() -> bool {
     crate::rr::ready() || crate::dlssfg::generated_each() > 0
 }
 
-/// Skip the texture heap check with `None`. Otherwise report whether the card
-/// is over target, the only case where a smaller fraction of free space
-/// justifies moving textures.
-pub(crate) fn compaction_pressure(always: bool) -> Option<bool> {
-    compaction_pressure_for(figures(), always, upscaler_on())
+/// Outside the normal near-target gate, only a tight budget can trigger
+/// compaction. Check the original sample against the cached figures. Never
+/// refresh DXGI here or wait for another thread that is refreshing it.
+pub(crate) fn past_copy_cap(used: u64, target: u64) -> bool {
+    if used == 0 || target >= SHARE_UNDER {
+        return false;
+    }
+    let Some(f) = LOOK.try_lock().ok().and_then(|look| look.figures) else { return false };
+    (f.used, f.target()) == (used, target)
+        && compaction_pressure_for(Some(f), false, upscaler_on()).is_some()
 }
 
 fn compaction_pressure_for(figures: Option<Figures>, always: bool, upscaler: bool) -> Option<bool> {
