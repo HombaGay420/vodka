@@ -143,16 +143,19 @@ fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
 /// Only sheds a slot whose reload probe returns the held bytes, so a shed
 /// entry is always persisted/reproducible from the shader cache.
 pub(crate) fn shed_dxil() {
-    if !can_probe_dxil(shed_dxil_enabled(), crate::shader_cache::counts()) {
-        return;
-    }
-    let snapshot: Vec<Arc<Shader>> = {
+    shed_dxil_with(shed_dxil_enabled(), crate::shader_cache::counts(), || {
         let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
-    };
+    });
+}
+
+fn shed_dxil_with(enabled: bool, counts: (u64, u64), snapshot: impl FnOnce() -> Vec<Arc<Shader>>) {
+    if !can_probe_dxil(enabled, counts) {
+        return;
+    }
     let mut count = 0u64;
     let mut freed = 0u64;
-    for s in &snapshot {
+    for s in &snapshot() {
         for quad in [false, true] {
             if let Some(bytes) = s.shed_dxil_if_safe(quad) {
                 count += 1;
@@ -1439,11 +1442,23 @@ mod shed_tests {
     #[test]
     fn no_disk_cache_activity_keeps_dxil_without_a_retranslation_probe() {
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        let s = shader("pixel", b"no-cache", Some(translated(vec![1, 2], false)), None);
+        let s = Arc::new(shader("pixel", b"no-cache", Some(translated(vec![1, 2], false)), None));
         let unexpected = |_: &[u8], _: bool| -> Option<Arc<[u8]>> {
             panic!("uncached shader must stay in memory")
         };
-        assert_eq!(s.shed_dxil_if_safe_with(false, can_probe_dxil(true, (0, 0)), &unexpected), None);
+        let mut idle_visited = false;
+        shed_dxil_with(true, (0, 0), || {
+            idle_visited = true;
+            vec![Arc::clone(&s)]
+        });
+        assert!(!idle_visited);
+        shed_dxil_with(false, (1, 0), || panic!("disabled shedding must skip the shader snapshot"));
+        let mut visited = false;
+        shed_dxil_with(true, (0, 1), || {
+            visited = true;
+            Vec::new()
+        });
+        assert!(visited);
         assert_eq!(s.dxil_bytes_with(false, false, &unexpected).as_deref(), Some(&[1, 2][..]));
         rebalance(s.translated().unwrap());
         assert!(can_probe_dxil(true, (1, 0)));

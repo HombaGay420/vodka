@@ -74,11 +74,13 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
 struct EntryFolder {
     path: PathBuf,
     allow_skips: bool,
+    // Legacy blobs have no host identity. Only D3D12 can approve one.
+    legacy: Option<PathBuf>,
 }
 
 impl EntryFolder {
     fn known(path: PathBuf) -> Self {
-        Self { path, allow_skips: true }
+        Self { path, allow_skips: true, legacy: None }
     }
 
     fn hint_dir(&self) -> Option<&Path> {
@@ -123,6 +125,7 @@ fn windows_entries<'a>(
             return EntryFolder {
                 path: dir.join(format!("blobs-{vendor:04x}-{device:04x}-unknown")),
                 allow_skips: false,
+                legacy: None,
             };
         };
         // The old shared `blobs/` has no reliable identity. Leave it intact.
@@ -134,7 +137,12 @@ fn windows_entries<'a>(
             v & 0xffff
         );
         tracing::info!(%folder, "pipeline blobs: using adapter and driver cache");
-        EntryFolder::known(dir.join(folder))
+        let legacy = dir.join("blobs");
+        EntryFolder {
+            path: dir.join(folder),
+            allow_skips: true,
+            legacy: legacy.is_dir().then_some(legacy),
+        }
     }))
 }
 
@@ -569,6 +577,7 @@ pub(crate) fn on_disk(name: &str) -> bool {
 enum Blob {
     Queued(Arc<[u8]>),
     File(Vec<u8>),
+    Legacy(Vec<u8>),
 }
 
 impl Blob {
@@ -577,10 +586,21 @@ impl Blob {
         Some(Self::File(bytes))
     }
 
+    // Keep an old entry out of the warm index until the live driver
+    // accepts it for this exact pipeline. A refusal takes the usual
+    // uncached creation path and leaves the shared folder untouched.
+    fn load<T, E>(&self, create: impl FnOnce(&[u8]) -> Result<T, E>, promote: impl FnOnce(Arc<[u8]>)) -> Result<T, E> {
+        let pso = create(self.payload())?;
+        if matches!(self, Self::Legacy(_)) {
+            promote(Arc::from(self.payload()));
+        }
+        Ok(pso)
+    }
+
     fn payload(&self) -> &[u8] {
         match self {
             Self::Queued(bytes) => bytes,
-            Self::File(bytes) => &bytes[HEADER..],
+            Self::File(bytes) | Self::Legacy(bytes) => &bytes[HEADER..],
         }
     }
 }
@@ -600,17 +620,27 @@ fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
         return Found::Blob(Blob::Queued(Arc::clone(blob)));
     }
-    let Some(dir) = entries() else { return Found::Absent };
+    let Some(folder) = entry_folder() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
-    let bytes = std::fs::read(path_of(dir, name));
-    let found = match bytes {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
-        Err(_) => Found::Damaged,
-        Ok(bytes) => Blob::from_file(bytes).map_or(Found::Damaged, Found::Blob),
-    };
+    let found = read_file(folder, name);
     COUNTS.read.add(began.elapsed());
     found
+}
+
+fn read_file(folder: &EntryFolder, name: &str) -> Found {
+    match std::fs::read(path_of(&folder.path, name)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let Some(dir) = &folder.legacy else { return Found::Absent };
+            let Ok(bytes) = std::fs::read(path_of(dir, name)) else { return Found::Absent };
+            if validated_payload(&bytes).is_none() {
+                return Found::Damaged;
+            }
+            Found::Blob(Blob::Legacy(bytes))
+        }
+        Err(_) => Found::Damaged,
+        Ok(bytes) => Blob::from_file(bytes).map_or(Found::Damaged, Found::Blob),
+    }
 }
 
 /// The offline preparation hint needs a valid payload, not just a filename.
@@ -762,10 +792,13 @@ pub(super) fn pipeline(
         Found::Blob(blob) => {
             let payload = blob.payload();
             let created = Instant::now();
-            let made = {
-                let _call = call("load", name);
-                create(Attempt { name, cached: Some(payload) })
-            };
+            let made = blob.load(
+                |bytes| {
+                    let _call = call("load", name);
+                    create(Attempt { name, cached: Some(bytes) })
+                },
+                |accepted| queue(name, accepted, false),
+            );
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
@@ -1325,6 +1358,7 @@ mod tests {
             let folder = windows_entries(root, &cache, Some((0x10de, 0x2705, driver))).unwrap();
             assert_eq!(folder.path, root.join("blobs-10de-2705-unknown"));
             assert!(folder.hint_dir().is_none());
+            assert!(folder.legacy.is_none());
         }
     }
 
@@ -1360,6 +1394,46 @@ mod tests {
         std::fs::remove_file(&file)?;
         std::fs::remove_dir(file.parent().unwrap())?;
         std::fs::remove_dir(legacy)?;
+        std::fs::remove_dir(root)
+    }
+
+    #[test]
+    fn legacy_entries_require_driver_acceptance_and_never_override_scoped_files() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("larp-legacy-{}", std::process::id()));
+        let name = "00000000000000000000000000000001";
+        let old = path_of(&root.join("blobs"), name);
+        std::fs::create_dir_all(old.parent().unwrap())?;
+        let cache = OnceLock::new();
+        let folder = windows_entries(&root, &cache, Some((0x10de, 0x2705, Some(DRIVER)))).unwrap();
+        let scoped = path_of(&folder.path, name);
+        let encoded = |x: &[u8]| [header(x).as_slice(), x].concat();
+        std::fs::write(&old, encoded(b"old"))?;
+        let Found::Blob(blob) = read_file(folder, name) else { panic!("legacy miss") };
+        assert_eq!(blob.load(|_| Err::<(), _>("driver"), |_| panic!("refused")), Err("driver"));
+        assert!(!scoped.exists());
+        std::fs::create_dir_all(scoped.parent().unwrap())?;
+        let mut promoted = None;
+        let accepted = blob.load(
+            |bytes| {
+                assert_eq!(bytes, b"old");
+                Ok::<_, ()>(())
+            },
+            |bytes| promoted = Some(bytes),
+        );
+        assert!(accepted.is_ok());
+        assert_eq!(promoted.as_deref(), Some(b"old".as_slice()));
+        assert_eq!(std::fs::read(&old)?, encoded(b"old"));
+        std::fs::write(&old, b"broken")?;
+        assert!(matches!(read_file(folder, name), Found::Damaged));
+        std::fs::write(&scoped, encoded(b"new"))?;
+        let Found::Blob(blob) = read_file(folder, name) else { panic!("scoped miss") };
+        assert_eq!(blob.payload(), b"new");
+        blob.load(|_| Ok::<_, ()>(()), |_| panic!("already scoped")).unwrap();
+        for path in [old, scoped] {
+            std::fs::remove_file(&path)?;
+            std::fs::remove_dir(path.parent().unwrap())?;
+            std::fs::remove_dir(path.parent().unwrap().parent().unwrap())?;
+        }
         std::fs::remove_dir(root)
     }
 
