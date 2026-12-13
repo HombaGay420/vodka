@@ -8,7 +8,7 @@ import { ShaderStats } from '../src/shaderStats.ts'
 
 // Drive the real status and switch handlers without starting a native process.
 const main = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest)
-const names = ['wireEvents', 'resetLiveMetrics', 'updateShaderDrawer', 'handleProcessStatus',
+const names = ['preparationKey', 'wireEvents', 'resetLiveMetrics', 'updateShaderDrawer', 'handleProcessStatus',
   'launchProcess', 'stopProcess', 'isBusyProcess', 'changePath', 'matchesShaderRun']
 const handlers = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 const script = new Script(ts.transpileModule(handlers.map(node => node.getText(main)).join('\n'), {
@@ -141,5 +141,20 @@ test('autoplay needs a successful shader, even on a clean exit with completed pr
     s.status(false)
     await tick()
     assert.deepEqual(s.calls, [], lines.join(' / '))
+  }
+})
+
+test('autoplay rechecks preparation options after pending writes', async () => {
+  for (const [option, value] of [['anisotropy', '16'], ['prepareMode', 'fast'], ['perfOverlay', true]]) {
+    const s = await fixture()
+    s.check(true)
+    s.shaderStats.ingest('PROGRESS 10/10')
+    const writes = Promise.withResolvers()
+    s.writes = writes.promise
+    s.status(false)
+    s.config.launch[option] = value
+    writes.resolve()
+    await tick()
+    assert.deepEqual(s.calls, option === 'perfOverlay' ? [['start_process', 'play']] : [])
   }
 })

@@ -203,7 +203,8 @@ let capturingBind: { action: string; index: number | null } | null = null
 let lookKeysOpen = false
 
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
-let playAfterShaders: { paths: Paths; enabled: boolean } | undefined
+type PreparedLaunch = { paths: Paths; key: string; enabled: boolean }
+let playAfterShaders: PreparedLaunch | undefined
 let shaderStats = new ShaderStats()
 let shaderResult: { interrupted: boolean } | undefined
 
@@ -3251,7 +3252,7 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
   if (revision === updateRevision && typeof chosen === 'string') await changePath(key, chosen)
 }
 
-async function launchProcess(kind: ProcessKind, requestedPaths?: Paths): Promise<void> {
+async function launchProcess(kind: ProcessKind, prepared?: PreparedLaunch): Promise<void> {
   if (isBusyProcess() || runtimeBusy || modsBusy || updateInstalling) return
   if (!pathsReady(kind, pathStates)) return
   starting = true
@@ -3273,11 +3274,12 @@ async function launchProcess(kind: ProcessKind, requestedPaths?: Paths): Promise
     await flushPendingWrites()
     if (needsCache && edit !== cacheEdit) return
     // A folder selection can finish while the automatic launch waits for saves.
-    if (requestedPaths && Object.entries(requestedPaths).some(([key, path]) => config.paths[key as keyof Paths] !== path)) return
+    if (prepared && preparationKey(config.launch) !== prepared.key) return
+    if (prepared && Object.entries(prepared.paths).some(([key, path]) => config.paths[key as keyof Paths] !== path)) return
     if (revision !== updateRevision || updateInstalling || !pathsReady(kind, pathStates)) return
     // Bind the switch to the exact paths sent to Prepare. Changing a path
     // disarms it until another preparation starts, even after a tab change.
-    if (kind === 'shaders') playAfterShaders = { paths: { ...config.paths }, enabled: false }
+    if (kind === 'shaders') playAfterShaders = { paths: { ...config.paths }, key: preparationKey(config.launch), enabled: false }
     const request = { config, kind, changes: {} }
     await invoke<void>('start_process', request)
   } catch (error) {
@@ -4894,6 +4896,12 @@ async function changeLanguage(value: string): Promise<void> {
   void saveConfig().catch(() => { /* saveConfig already reports errors. */ })
 }
 
+// Filtering changes static samplers on builds that expose that option.
+// Play-only settings such as the overlay do not invalidate preparation.
+function preparationKey(launch: LaunchOptions & { anisotropy?: string }): string {
+  return JSON.stringify([launch.prepareMode, launch.anisotropy])
+}
+
 function handleProcessStatus(payload: ProcessStatus): void {
   const wasActive = !!process?.active
   const wasPreparing = wasActive && process?.kind === 'shaders'
@@ -4903,8 +4911,8 @@ function handleProcessStatus(payload: ProcessStatus): void {
   if (!process.active) {
     const interrupted = process.cancelled || process.failed
     // A 100% progress update can precede cancellation or a failed exit.
-    const requestedPaths = wasPreparing && process.kind === 'shaders' && playAfterShaders?.enabled
-      && !stopping && !interrupted && shaderStats.canAutoPlay ? playAfterShaders.paths : undefined
+    const prepared = wasPreparing && process.kind === 'shaders' && playAfterShaders?.enabled
+      && !stopping && !interrupted && shaderStats.canAutoPlay ? playAfterShaders : undefined
     playAfterShaders = undefined
     stopping = false
     if (wasPreparing && process.kind === 'shaders') shaderResult = { interrupted }
@@ -4916,7 +4924,7 @@ function handleProcessStatus(payload: ProcessStatus): void {
       setNotice(process.message, process.failed)
     }
     if (process.kind === 'play') void refreshSettings()
-    if (requestedPaths) void launchProcess('play', requestedPaths)
+    if (prepared) void launchProcess('play', prepared)
   }
   updateChrome()
 }
