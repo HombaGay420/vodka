@@ -6380,6 +6380,26 @@ fn join_copy_ranges(
     ranges.truncate(kept);
 }
 
+/// Feed both retained indices directly. They are already joined on entry.
+/// Do not re-sort an existing prefix for a submission with no new writes.
+fn join_writes(
+    written: &mut Vec<(usize, usize)>,
+    by_copy: &mut Vec<(usize, usize, usize)>,
+    writes: impl IntoIterator<Item = (usize, usize, usize)>,
+) {
+    let before = written.len();
+    for (owner, a, b) in writes {
+        if a < b {
+            written.push((a, b));
+            by_copy.push((owner, a, b));
+        }
+    }
+    if written.len() != before {
+        join_ranges(written, []);
+        join_copy_ranges(by_copy, []);
+    }
+}
+
 /// Whether anything is in the air.
 fn flying() -> bool {
     if !late() {

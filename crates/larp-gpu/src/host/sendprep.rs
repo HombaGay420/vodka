@@ -249,13 +249,12 @@ impl Prefix {
         self.take_including(summaries, std::iter::empty);
     }
 
-    fn take_including<I>(&mut self, summaries: &[Summary], extra: impl Fn() -> I)
+    fn take_including<I>(&mut self, summaries: &[Summary], extra: impl FnOnce() -> I)
     where
         I: Iterator<Item = (usize, usize, usize)>,
     {
-        let writes = || summaries.iter().flat_map(|s| s.writes.iter().copied()).chain(extra());
-        super::join_ranges(&mut self.written, writes().map(|(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut self.by_copy, writes());
+        let writes = summaries.iter().flat_map(|s| s.writes.iter().copied()).chain(extra());
+        super::join_writes(&mut self.written, &mut self.by_copy, writes);
         super::join_ranges(
             &mut self.read,
             summaries.iter().flat_map(|s| s.reads.iter().map(|&(_, a, b, _)| (a, b))),
