@@ -620,25 +620,6 @@ mod tests {
     }
 
     #[test]
-    fn anisotropy_round_trips_supported_levels_independently_of_mip_bias() {
-        let mut config: Config = serde_json::from_str(r#"{"launch":{"mipBias":-0.5}}"#).unwrap();
-        assert_eq!(config.launch.anisotropy, DEFAULT);
-        for value in ["2", "4", "8", "16", DEFAULT] {
-            config.launch.anisotropy = value.into();
-            config.validate().unwrap();
-            let saved = serde_json::to_value(&config).unwrap();
-            assert_eq!(saved["launch"]["anisotropy"], value);
-            let restored = serde_json::from_value::<Config>(saved).unwrap();
-            assert_eq!(restored.launch.anisotropy, value);
-            assert_eq!(restored.launch.mip_bias, Some(-0.5));
-        }
-        for invalid in ["", "0", "1", "3", "8x", "32"] {
-            config.launch.anisotropy = invalid.into();
-            assert!(config.validate().is_err(), "{invalid}");
-        }
-    }
-
-    #[test]
     fn dlss_int8_defaults_to_off_and_validates_modes() {
         let mut config: Config =
             serde_json::from_str(r#"{"launch": {"dlssPreset": "K"}}"#).unwrap();
@@ -660,6 +641,25 @@ mod tests {
             config.validate().unwrap_err().to_string(),
             "Choose a supported DLSS INT8 mode"
         );
+    }
+
+    #[test]
+    fn anisotropy_round_trips_supported_levels_independently_of_mip_bias() {
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"mipBias":-0.5}}"#).unwrap();
+        assert_eq!(config.launch.anisotropy, DEFAULT);
+        for value in ["2", "4", "8", "16", DEFAULT] {
+            config.launch.anisotropy = value.into();
+            config.validate().unwrap();
+            let saved = serde_json::to_value(&config).unwrap();
+            assert_eq!(saved["launch"]["anisotropy"], value);
+            let restored = serde_json::from_value::<Config>(saved).unwrap();
+            assert_eq!(restored.launch.anisotropy, value);
+            assert_eq!(restored.launch.mip_bias, Some(-0.5));
+        }
+        for invalid in ["", "0", "1", "3", "8x", "32"] {
+            config.launch.anisotropy = invalid.into();
+            assert!(config.validate().is_err(), "{invalid}");
+        }
     }
 
     #[test]

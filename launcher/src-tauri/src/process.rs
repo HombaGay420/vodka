@@ -395,6 +395,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             .into_iter()
             .find(|path| path.is_dir())
     };
+    if config.launch.anisotropy != DEFAULT {
+        child.env("LARP_ANISOTROPY", &config.launch.anisotropy);
+    }
     let Some(dir) = shader_replace else {
         anyhow::bail!(
             "Missing 'shader-replace' folder next to vodka.exe ({}). Extract the full vodka-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
@@ -402,9 +405,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         );
     };
     child.env("LARP_SHADER_REPLACE", dir);
-    if config.launch.anisotropy != DEFAULT {
-        child.env("LARP_ANISOTROPY", &config.launch.anisotropy);
-    }
     if kind == Kind::Shaders {
         return Ok(child);
     }
