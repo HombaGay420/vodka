@@ -800,6 +800,21 @@ mod tests {
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
 
     #[test]
+    fn an_eight_gb_card_keeps_room_for_the_upscaler_and_frame_generation() {
+        let plain = placement_cap(EIGHT_GB_BUDGET, false);
+        let upscaled = placement_cap(EIGHT_GB_BUDGET, true);
+        assert_eq!(plain, EIGHT_GB_BUDGET / 10 * 8, "with neither on, as before");
+        assert_eq!(plain - upscaled, UPSCALER_ROOM);
+        let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 4 * GIB };
+        assert_eq!(placement_room_since(f, 0, true), upscaled - 4 * GIB);
+        assert_eq!(placement_room_since(f, 0, false), plain - 4 * GIB);
+        // A placement that fits under four fifths but eats the upscaler's room is refused.
+        let f = Figures { used: upscaled, ..f };
+        assert_eq!(placement_room_since(f, 0, true), 0);
+        assert!(placement_room_since(f, 0, false) >= UPSCALER_ROOM);
+    }
+
+    #[test]
     fn budget_window_keeps_short_spikes_and_pairs_use_with_the_concurrent_budget() {
         let mut window = BudgetWindow::EMPTY;
         let f = Figures { budget: 6953 << 20, system: 6953 << 20, used: 6937 << 20 };
@@ -832,21 +847,6 @@ mod tests {
         let zero = Figures { budget: 0, system: 0, used: 0 };
         assert_eq!(pressure_card_mb(Some(zero)), [Some(0), Some(0), Some(0), None]);
         assert_eq!(pressure_card_mb(None), [None; 4]);
-    }
-
-    #[test]
-    fn an_eight_gb_card_keeps_room_for_the_upscaler_and_frame_generation() {
-        let plain = placement_cap(EIGHT_GB_BUDGET, false);
-        let upscaled = placement_cap(EIGHT_GB_BUDGET, true);
-        assert_eq!(plain, EIGHT_GB_BUDGET / 10 * 8, "with neither on, as before");
-        assert_eq!(plain - upscaled, UPSCALER_ROOM);
-        let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 4 * GIB };
-        assert_eq!(placement_room_since(f, 0, true), upscaled - 4 * GIB);
-        assert_eq!(placement_room_since(f, 0, false), plain - 4 * GIB);
-        // A placement that fits under four fifths but eats the upscaler's room is refused.
-        let f = Figures { used: upscaled, ..f };
-        assert_eq!(placement_room_since(f, 0, true), 0);
-        assert!(placement_room_since(f, 0, false) >= UPSCALER_ROOM);
     }
 
     #[test]
