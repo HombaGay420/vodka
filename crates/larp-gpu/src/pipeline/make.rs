@@ -375,6 +375,14 @@ impl Pending {
         }
     }
 
+    // The quad list stores the base key. It is flushed before the drawn
+    // list, so an interrupted save can leave only this evidence of use.
+    // Sharing a target set with a recorded base is not enough.
+    fn was_drawn_quad(&self, drawn: &HashSet<String>, quads: &HashSet<String>) -> bool {
+        drawn.contains(self.key())
+            || self.base.as_ref().is_some_and(|base| quads.contains(base.key()))
+    }
+
     fn should_preload_keep(&self) -> bool {
         if self.computes() {
             return false;
@@ -1469,7 +1477,7 @@ fn listed() {
             queued += 1;
             if variant {
                 let q = shared(Pending::quad_of(&p));
-                if drawn_keys.contains(q.key()) {
+                if q.was_drawn_quad(drawn_keys, &with_variant) {
                     q.mark_preload_drawn();
                     drawn_marked += 1;
                 }
@@ -2971,6 +2979,18 @@ mod tests {
         assert!(!checks.allows(TIER_NO_DEPTH_OTHER, floor, || Some((floor, floor - 1))));
         assert!(!checks.allows(TIER_NO_DEPTH_SHADOW, floor, || panic!("group already stopped")));
         assert!(checks.allows(TIER_DRAWN, PRELOAD_DRAWN_FLOOR_BYTES, || None));
+    }
+
+    #[test]
+    fn replay_recognizes_exact_quad_history_after_an_interrupted_flush() {
+        let base = Arc::new(Pending::new(Vec::new(), None));
+        let quad = Pending::quad_of(&base);
+        let empty = HashSet::new();
+        let quads = HashSet::from([base.key().to_owned()]);
+        assert!(quad.was_drawn_quad(&empty, &quads));
+        assert!(quad.was_drawn_quad(&HashSet::from([quad.key().to_owned()]), &empty));
+        assert!(!quad.was_drawn_quad(&empty, &empty));
+        assert!(!quad.was_drawn_quad(&quads, &HashSet::from(["another base".to_owned()])));
     }
 
     #[test]
