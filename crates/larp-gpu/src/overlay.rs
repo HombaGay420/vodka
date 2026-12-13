@@ -719,15 +719,18 @@ impl Texel {
 
 #[test]
 fn float_overlay_table_matches_each_display_value() {
-    let picture = Picture { width: 256, height: 1, pixels: (0..=u8::MAX).map(|v| [v; 3]).collect() };
+    // Each channel visits all 256 values in a different order.
+    let pixels = (0..=u8::MAX).map(|v| [v, v.wrapping_add(73), !v]).collect();
+    let picture = Picture { width: 256, height: 1, pixels };
     let mut output = [[0u16; 4]; 256];
     // SAFETY: one tightly packed row of 256 RGBA16F texels.
     unsafe { encode(&picture, Texel::Rgba16f, output.as_mut_ptr().cast(), 256 * 8) };
-    for v in 0..=u8::MAX {
-        let c = f32::from(v) / 255.0;
-        let linear = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
-        let channel = half(linear);
-        assert_eq!(output[v as usize], [channel, channel, channel, half(1.0)]);
+    for (pixel, actual) in picture.pixels.iter().zip(output) {
+        let [r, g, b] = pixel.map(|v| {
+            let c = f32::from(v) / 255.0;
+            half(if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) })
+        });
+        assert_eq!(actual, [r, g, b, half(1.0)]);
     }
 }
 
