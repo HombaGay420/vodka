@@ -1125,18 +1125,6 @@ mod tests {
     use super::{dlss_int8_ini, dlss_int8_modes};
 
     #[test]
-    fn cached_options_distinguish_ui_changes_and_frame_count_step_downs() {
-        let mut keys = std::collections::HashSet::new();
-        for count in 1..=5 {
-            for (on, recompose) in [(false, false), (true, false), (true, true)] {
-                let key = super::options_key(on, count, recompose);
-                assert_ne!(key, 0);
-                assert!(keys.insert(key));
-            }
-        }
-    }
-
-    #[test]
     fn dlss_int8_accepts_modes_and_aliases_case_insensitively() {
         for (names, modes) in [
             (["auto-precision", "auto-int8"], ("Auto-INT8", "Mixed")),
@@ -1174,6 +1162,18 @@ mod tests {
     fn dlss_int8_ini_enables_the_package_frame_generation_when_asked() {
         let ini = dlss_int8_ini("Auto-INT8", "Mixed", true);
         assert!(ini.contains("[General]\nEnabled=1\n"), "{ini}");
+    }
+
+    #[test]
+    fn cached_options_distinguish_ui_changes_and_frame_count_step_downs() {
+        let mut keys = std::collections::HashSet::new();
+        for count in 1..=5 {
+            for (on, recompose) in [(false, false), (true, false), (true, true)] {
+                let key = super::options_key(on, count, recompose);
+                assert_ne!(key, 0);
+                assert!(keys.insert(key));
+            }
+        }
     }
 
     #[test]
