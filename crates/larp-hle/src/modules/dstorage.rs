@@ -394,6 +394,8 @@ struct Scheduler {
 const COST: [u64; 4] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+/// Unsubmitted commands retained per idle queue after a normal submit.
+const SUBMIT_KEEP_BYTES: usize = 16 << 10;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
@@ -780,7 +782,7 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
@@ -790,6 +792,11 @@ impl Lanes {
                     lane.statuses.push_back((seq, status));
                 }
             }
+        }
+        // A queue normally submits groups of similar size. Retain the
+        // allocation under that workload, but release one-off large bursts.
+        if lane.unsubmitted.capacity() > SUBMIT_KEEP_BYTES / size_of::<Command>() {
+            lane.unsubmitted = Vec::new();
         }
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
@@ -1729,6 +1736,33 @@ mod queue_tests {
             .unsubmitted
             .push(Command::Read(QueuedRequest::new(test_req(source_size, ZLIB)), None));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn submitting_reuses_small_command_storage_and_releases_large_reservations() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        let pending = &mut lanes.lanes.get_mut(&1).unwrap().unsubmitted;
+        pending.reserve(4);
+        let capacity = pending.capacity();
+        assert!(capacity * size_of::<Command>() <= SUBMIT_KEEP_BYTES);
+        let storage = pending.as_ptr();
+
+        for size in [4096, 8192] {
+            push_read(&mut lanes, 1, size);
+            let pending = &lanes.lanes[&1].unsubmitted;
+            assert!(pending.is_empty());
+            assert_eq!(pending.capacity(), capacity);
+            assert_eq!(pending.as_ptr(), storage);
+        }
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.reserve(SUBMIT_KEEP_BYTES / size_of::<Command>() + 1);
+        push_read(&mut lanes, 1, 16_384);
+        let lane = &lanes.lanes[&1];
+        assert_eq!(lane.unsubmitted.capacity(), 0);
+        assert_eq!(
+            lane.reads.iter().map(|(_, r, ..)| r.source_size).collect::<Vec<_>>(),
+            [4096, 8192, 16_384]
+        );
     }
 
     #[test]
