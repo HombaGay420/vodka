@@ -2101,20 +2101,6 @@ mod tests {
     }
 
     #[test]
-    fn taau_blocks_frame_generation_only_while_selected() {
-        let selected = |backend: u32| (u64::from(backend) << super::UPSCALER_SHIFT) | u64::from(QUALITY.to_bits());
-        assert!(super::taau_for(super::NOT_TAKEN, OWN));
-        assert!(!super::taau_for(super::NOT_TAKEN, super::DEFAULT));
-        for backend in [DLSS, FSR, XESS] {
-            assert!(!super::taau_for(super::NOT_TAKEN, backend));
-            // Neither direction of a pending F10 change takes effect early.
-            assert!(!super::taau_for(selected(backend), OWN));
-            assert!(super::taau_for(selected(OWN), backend));
-            assert!(!super::taau_for(selected(backend), backend));
-        }
-    }
-
-    #[test]
     fn early_mip_scale_tracks_only_dlss_then_uses_the_aligned_width() {
         let selected = |backend: u32| (u64::from(backend) << super::UPSCALER_SHIFT) | u64::from(QUALITY.to_bits());
         assert_eq!(super::dlss_mip_scale(selected(DLSS), None), Some(QUALITY));
@@ -2126,6 +2112,20 @@ mod tests {
         for backend in [OWN, FSR, XESS] {
             assert_eq!(super::dlss_mip_scale(selected(backend), None), None);
             assert_eq!(super::dlss_mip_scale(selected(backend), Some(measured)), None);
+        }
+    }
+
+    #[test]
+    fn taau_blocks_frame_generation_only_while_selected() {
+        let selected = |backend: u32| (u64::from(backend) << super::UPSCALER_SHIFT) | u64::from(QUALITY.to_bits());
+        assert!(super::taau_for(super::NOT_TAKEN, OWN));
+        assert!(!super::taau_for(super::NOT_TAKEN, super::DEFAULT));
+        for backend in [DLSS, FSR, XESS] {
+            assert!(!super::taau_for(super::NOT_TAKEN, backend));
+            // Neither direction of a pending F10 change takes effect early.
+            assert!(!super::taau_for(selected(backend), OWN));
+            assert!(super::taau_for(selected(OWN), backend));
+            assert!(!super::taau_for(selected(backend), backend));
         }
     }
 
