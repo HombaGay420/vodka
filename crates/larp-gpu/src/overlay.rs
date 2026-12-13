@@ -717,6 +717,25 @@ impl Texel {
     }
 }
 
+// Only 256 display values can occur in an overlay channel. Preserve
+// the same transfer function and half conversion as the scalar path.
+fn linear_half_table() -> &'static [u16; 256] {
+    static TABLE: OnceLock<[u16; 256]> = OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(|i| {
+        let c = i as f32 / 255.0;
+        half(if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) })
+    }))
+}
+
+#[test]
+fn float_overlay_table_matches_each_display_value() {
+    for v in 0..=u8::MAX {
+        let c = f32::from(v) / 255.0;
+        let linear = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+        assert_eq!(linear_half_table()[v as usize], half(linear));
+    }
+}
+
 /// An f32 in [0, 1] as an IEEE half (normal values and zero only).
 fn half(v: f32) -> u16 {
     if v <= 0.0 {
@@ -741,14 +760,7 @@ fn half(v: f32) -> u16 {
 pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
     let pq = (texel == Texel::Rgb10a2 && crate::hdr::hdr_active()).then(crate::hdr::paper_white);
     let mut pq_cache: std::collections::HashMap<[u8; 3], u32> = std::collections::HashMap::new();
-    let linear = |v: u8| {
-        let c = f32::from(v) / 255.0;
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
+    let linear = (texel == Texel::Rgba16f).then(linear_half_table);
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
@@ -776,7 +788,8 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
                     }
                     Texel::Rgba16f => {
-                        let v = [half(linear(r)), half(linear(g)), half(linear(b)), half(1.0)];
+                        let lut = linear.expect("float output has a channel table");
+                        let v = [lut[r as usize], lut[g as usize], lut[b as usize], half(1.0)];
                         out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
                     }
                 }
