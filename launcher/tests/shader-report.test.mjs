@@ -8,7 +8,7 @@ import { ShaderStats } from '../src/shaderStats.ts'
 
 // Exercise the real launcher handlers with simulated process events and no native process.
 const main = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest)
-const names = ['resetLiveMetrics', 'ingestLogMetrics', 'updateShaderDrawer', 'handleProcessStatus',
+const names = ['preparationKey', 'resetLiveMetrics', 'ingestLogMetrics', 'updateShaderDrawer', 'handleProcessStatus',
   'launchProcess', 'matchesShaderRun', 'isBusyProcess', 'applySetupFix']
 const handlers = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
@@ -54,7 +54,7 @@ test('shader history follows the prepared inputs, even when changed before compl
   for (const [section, key, value] of [
     ['paths', 'gameDir', 'F:/other'], ['paths', 'larpExe', 'F:/other/vodka.exe'],
     ['paths', 'cacheDir', 'G:/new'], ['paths', 'shaderReplace', 'G:/shaders'],
-    ['launch', 'prepareMode', 'fast'],
+    ['launch', 'prepareMode', 'fast'], ['launch', 'anisotropy', '16'],
   ]) {
     for (const during of [true, false]) {
       const s = await fixture()

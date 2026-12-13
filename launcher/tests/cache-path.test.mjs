@@ -8,7 +8,7 @@ import { pathFields, gameTabPathKeys } from '../src/controls.ts'
 
 // Run delegated handlers and readiness redraws against deferred IPC, without Tauri.
 const main = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest)
-const names = ['launchProcess', 'saveConfig', 'wireEvents', 'runAction', 'changePath', 'savePath', 'pickPath', 'setUpdateEditingLocked',
+const names = ['preparationKey', 'launchProcess', 'saveConfig', 'wireEvents', 'runAction', 'changePath', 'savePath', 'pickPath', 'setUpdateEditingLocked',
   'refreshReady', 'pathIndicator', 'renderPathSettingRow', 'replaceContent']
 const handlers = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)

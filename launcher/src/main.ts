@@ -204,7 +204,7 @@ let lookKeysOpen = false
 
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
 let shaderStats = new ShaderStats()
-type ShaderPreparation = Pick<LaunchOptions, 'prepareMode'> & { paths: Paths }
+type ShaderPreparation = { paths: Paths; key: string }
 let shaderRun: { input: ShaderPreparation; result?: { stats: ShaderStats; interrupted: boolean } } | undefined
 
 /* ============================================================================
@@ -1079,7 +1079,7 @@ function matchesShaderRun(input: ShaderPreparation): boolean {
     (!cacheEdit || cacheEdit.value.trim() === paths.cacheDir) &&
     input.paths.gameDir === paths.gameDir && input.paths.larpExe === paths.larpExe &&
     input.paths.cacheDir === paths.cacheDir && input.paths.shaderReplace === paths.shaderReplace &&
-    input.prepareMode === launch.prepareMode
+    input.key === preparationKey(launch)
 }
 
 function updateShaderDrawer(): void {
@@ -3273,7 +3273,7 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
     if (revision !== updateRevision || updateInstalling || !pathsReady(kind, pathStates)) return
     const request = { config, kind, changes: {} }
     if (kind === 'shaders') {
-      shaderRun = { input: { paths: { ...config.paths }, prepareMode: config.launch.prepareMode } }
+      shaderRun = { input: { paths: { ...config.paths }, key: preparationKey(config.launch) } }
     }
     await invoke<void>('start_process', request)
   } catch (error) {
@@ -4892,6 +4892,12 @@ async function changeLanguage(value: string): Promise<void> {
   if (canvas) canvas.scrollTop = scroll
   el('launcher-language')?.focus({ preventScroll: true })
   void saveConfig().catch(() => { /* saveConfig already reports errors. */ })
+}
+
+// Filtering changes static samplers on builds that expose that option.
+// Play-only settings such as the overlay do not invalidate preparation.
+function preparationKey(launch: LaunchOptions & { anisotropy?: string }): string {
+  return JSON.stringify([launch.prepareMode, launch.anisotropy])
 }
 
 function handleProcessStatus(payload: ProcessStatus): void {
