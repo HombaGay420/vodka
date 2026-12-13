@@ -1017,6 +1017,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             frame,
             being_made = waiting(),
             shaders = ?p.shaders,
+            pipeline_key = p.key(),
+            quad_variant = p.base.is_some(),
+            drawn_history = drawn_history(PRIOR_DRAWN.get(), p.key()),
             "pipeline: stall on draw/dispatch"
         );
     }
@@ -1363,12 +1366,23 @@ fn lazy_pipelines() -> bool {
     })
 }
 
+static PRIOR_DRAWN: OnceLock<HashSet<String>> = OnceLock::new();
+
+// A stall can precede history initialization. Logging must not start a
+// disk read or wait for the startup reader. Membership is not a blob hit.
+fn drawn_history(history: Option<&HashSet<String>>, key: &str) -> &'static str {
+    match history {
+        None => "unknown",
+        Some(keys) if keys.contains(key) => "listed",
+        Some(_) => "unlisted",
+    }
+}
+
 /// Share one snapshot with the list reader. A title creation can win the
 /// race with listed() and put a pipeline on the workers' queue first.
 /// Mark it *before* either path can warm and discard a previously used PSO.
 fn prior_draws() -> &'static HashSet<String> {
-    static DRAWN: OnceLock<HashSet<String>> = OnceLock::new();
-    DRAWN.get_or_init(super::created::drawn)
+    PRIOR_DRAWN.get_or_init(super::created::drawn)
 }
 
 fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {
@@ -2887,6 +2901,16 @@ mod tests {
             let (steady, held) = fit_to_free_ram((12, 16), Some(avail));
             assert!(held >= steady, "{avail}");
         }
+    }
+
+    #[test]
+    fn stall_history_distinguishes_unavailable_and_exact_variant_keys() {
+        let base = "0123456789abcdef0123456789abcdef";
+        let quad = quad_key(base);
+        let keys = HashSet::from([quad.clone()]);
+        assert_eq!(drawn_history(None, base), "unknown");
+        assert_eq!(drawn_history(Some(&keys), base), "unlisted");
+        assert_eq!(drawn_history(Some(&keys), &quad), "listed");
     }
 
     #[test]
