@@ -962,9 +962,12 @@ fn schedule_remaining(
     first_present: Option<Instant>,
     interval: Duration,
     each: u32,
+    dropped: &AtomicU64,
 ) {
     let Some(first) = first_present else {
-        // No intermediate picture was submitted. The original is due now.
+        // All generated pictures were counted before the first attempt.
+        // None were submitted or queued. The original is still due now.
+        dropped.fetch_add(u64::from(each), Relaxed);
         waiting.push_back((started, Shown::Kept));
         return;
     };
@@ -1622,7 +1625,7 @@ pub(crate) fn present(
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     let first = p.show(host, Shown::Generated(0));
-    schedule_remaining(&mut p.waiting, now, first, p.interval, each);
+    schedule_remaining(&mut p.waiting, now, first, p.interval, each, &DROPPED);
     drop(presenting);
     WAITING.notify_one();
     true
@@ -2190,7 +2193,7 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
-    use super::{Duration, Instant, Shown, VecDeque, schedule_remaining};
+    use super::{AtomicU64, Duration, Instant, Relaxed, Shown, VecDeque, schedule_remaining};
 
     #[test]
     fn fsr_spacing_starts_when_the_first_present_is_submitted() {
@@ -2199,7 +2202,7 @@ mod tests {
         for preparation_ms in [0, 5, 23] {
             let first = start + Duration::from_millis(preparation_ms);
             let mut queue = VecDeque::new();
-            schedule_remaining(&mut queue, start, Some(first), interval, 1);
+            schedule_remaining(&mut queue, start, Some(first), interval, 1, &AtomicU64::new(0));
             let (due, shown) = queue.pop_front().unwrap();
             assert_eq!(due.saturating_duration_since(first), Duration::from_millis(16));
             assert!(shown == Shown::Kept && queue.is_empty());
@@ -2211,7 +2214,9 @@ mod tests {
         let start = Instant::now();
         let first = start + Duration::from_millis(6);
         let mut queue = VecDeque::new();
-        schedule_remaining(&mut queue, start, Some(first), Duration::from_millis(32), 3);
+        let dropped = AtomicU64::new(0);
+        schedule_remaining(&mut queue, start, Some(first), Duration::from_millis(32), 3, &dropped);
+        assert_eq!(dropped.load(Relaxed), 0);
         for (ms, picture) in [(8, Shown::Generated(1)), (16, Shown::Generated(2)), (24, Shown::Kept)] {
             assert!(queue.pop_front() == Some((first + Duration::from_millis(ms), picture)));
         }
@@ -2222,8 +2227,12 @@ mod tests {
     fn fsr_never_waits_for_a_generated_picture_that_was_not_submitted() {
         let start = Instant::now();
         let mut queue = VecDeque::new();
-        schedule_remaining(&mut queue, start, None, Duration::from_millis(32), 1);
-        assert!(queue.pop_front() == Some((start, Shown::Kept)) && queue.is_empty());
+        let dropped = AtomicU64::new(0);
+        for each in [1, 3] {
+            schedule_remaining(&mut queue, start, None, Duration::from_millis(32), each, &dropped);
+            assert!(queue.pop_front() == Some((start, Shown::Kept)) && queue.is_empty());
+        }
+        assert_eq!(dropped.load(Relaxed), 4);
     }
 
     #[test]
