@@ -672,27 +672,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             // At whole scales each output pixel belongs to exactly one font
             // pixel. Leave the background untouched where the glyph is clear.
             if k >= 1.0 && k.fract() == 0.0 {
-                let step = k as u32;
-                for (gy, bits) in glyph.iter().enumerate() {
-                    let top = y0 + gy as u32 * step;
-                    if top >= y1 {
-                        break;
-                    }
-                    for (gx, &set) in bits.iter().enumerate() {
-                        if !set {
-                            continue;
-                        }
-                        let left = x0 + gx as u32 * step;
-                        if left >= x1 {
-                            break;
-                        }
-                        let right = (left + step).min(x1);
-                        for y in top..(top + step).min(y1) {
-                            let row = (y * width) as usize;
-                            pixels[row + left as usize..row + right as usize].fill(colour);
-                        }
-                    }
-                }
+                draw_whole_glyph(&mut pixels, width, &glyph, [x0, y0, x1, y1], k as u32, colour);
                 continue;
             }
             for y in y0..y1 {
@@ -724,6 +704,37 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         width,
         height,
         pixels,
+    }
+}
+
+#[inline]
+fn draw_whole_glyph<const N: usize>(
+    pixels: &mut [[u8; 3]],
+    width: u32,
+    glyph: &[[bool; N]],
+    [x0, y0, x1, y1]: [u32; 4],
+    step: u32,
+    colour: [u8; 3],
+) {
+    for (gy, bits) in glyph.iter().enumerate() {
+        let top = y0 + gy as u32 * step;
+        if top >= y1 {
+            break;
+        }
+        for (gx, &set) in bits.iter().enumerate() {
+            if !set {
+                continue;
+            }
+            let left = x0 + gx as u32 * step;
+            if left >= x1 {
+                break;
+            }
+            let right = (left + step).min(x1);
+            for y in top..(top + step).min(y1) {
+                let row = (y * width) as usize;
+                pixels[row + left as usize..row + right as usize].fill(colour);
+            }
+        }
     }
 }
 
@@ -1127,6 +1138,20 @@ mod copy {
 #[cfg(test)]
 mod theme_tests {
     use super::*;
+
+    #[test]
+    fn integer_glyph_clips_inside_the_last_column_and_row() {
+        let bg = [1, 2, 3];
+        let ink = [71, 20, 9];
+        let mut pixels = [bg; 6 * 6];
+        // At scale two the last filled block crosses both exclusive edges.
+        draw_whole_glyph(&mut pixels, 6, &[[true, true], [false, true]], [1, 1, 4, 4], 2, ink);
+        for (i, &pixel) in pixels.iter().enumerate() {
+            let (x, y) = (i % 6, i / 6);
+            let filled = (1..=3).contains(&x) && (1..=2).contains(&y) || (x, y) == (3, 3);
+            assert_eq!(pixel, if filled { ink } else { bg }, "({x}, {y})");
+        }
+    }
 
     #[test]
     fn whole_scale_text_matches_the_font_over_a_selected_band() {
