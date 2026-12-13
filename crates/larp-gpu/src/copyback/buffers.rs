@@ -453,9 +453,24 @@ fn intersects<K, W>(buffers: &HashMap<usize, K>, writes: &crate::host::FastMap<u
 /// last group copies the exposure targets into their CPU buffers (#912).
 pub(crate) fn will_copy<'a>(mut runs: impl Iterator<Item = &'a HostList>) -> bool {
     let kepts = kept();
-    !kepts.first.is_empty()
-        || (!kepts.by_resource.is_empty()
-            && runs.any(|run| run.with_texture_writes(|writes| intersects(&kepts.by_resource, writes))))
+    needs_copy(!kepts.by_resource.is_empty(), !kepts.first.is_empty(), || {
+        runs.any(|run| run.with_texture_writes(|writes| intersects(&kepts.by_resource, writes)))
+    })
+}
+
+fn needs_copy(mapped: bool, first: bool, written: impl FnOnce() -> bool) -> bool {
+    // Match written's empty-map guard even if a stale first copy remains.
+    mapped && (first || written())
+}
+
+#[test]
+fn split_probe_skips_lists_when_no_mapping_or_first_copy_decides_it() {
+    for first in [false, true] {
+        assert!(!needs_copy(false, first, || panic!("no mapped resource")));
+    }
+    assert!(needs_copy(true, true, || panic!("already pending")));
+    assert!(!needs_copy(true, false, || false));
+    assert!(needs_copy(true, false, || true));
 }
 
 #[test]
