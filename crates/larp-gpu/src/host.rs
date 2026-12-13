@@ -15519,9 +15519,7 @@ impl Host {
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
-        // Decide once. A capture must never use an asynchronous present slot.
-        let save_frame = crate::capture::wanted(frame);
-        let read_now = save_frame || crate::capture::listed(frame);
+        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
@@ -15620,7 +15618,10 @@ impl Host {
                     crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
                 }
             }
-            let capture = save_frame
+            // With a capture folder, wanted includes every listed frame.
+            // A listed frame without a folder only requests synchronous presentation.
+            // Never re-sample the live capture request after selecting a present slot.
+            let capture = (read_now && crate::capture::folder().is_some())
                 .then(|| {
                     let source = if drawn && !crate::capture::scene_only() {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
