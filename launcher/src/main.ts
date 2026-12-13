@@ -203,9 +203,9 @@ let capturingBind: { action: string; index: number | null } | null = null
 let lookKeysOpen = false
 
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
+let playAfterShaders: { paths: Paths; enabled: boolean } | undefined
 let shaderStats = new ShaderStats()
 let shaderResult: { interrupted: boolean } | undefined
-let playAfterShaders: { paths: Paths; enabled: boolean } | undefined
 
 /* ============================================================================
  * Utilities
@@ -3278,10 +3278,11 @@ async function launchProcess(kind: ProcessKind, requestedPaths?: Paths): Promise
     // Bind the switch to the exact paths sent to Prepare. Changing a path
     // disarms it until another preparation starts, even after a tab change.
     if (kind === 'shaders') playAfterShaders = { paths: { ...config.paths }, enabled: false }
-    await invoke<void>('start_process', { config, kind, changes: {} })
+    const request = { config, kind, changes: {} }
+    await invoke<void>('start_process', request)
   } catch (error) {
-    if (kind === 'shaders') playAfterShaders = undefined
     telemetry.startedAt = null
+    if (kind === 'shaders') playAfterShaders = undefined
     setNotice(error, true)
   } finally {
     starting = false
@@ -4906,7 +4907,7 @@ function handleProcessStatus(payload: ProcessStatus): void {
       && !stopping && !interrupted && shaderStats.canAutoPlay ? playAfterShaders.paths : undefined
     playAfterShaders = undefined
     stopping = false
-    if (process.kind === 'shaders') shaderResult = { interrupted }
+    if (wasPreparing && process.kind === 'shaders') shaderResult = { interrupted }
     telemetry.startedAt = null
     if (process.failed && process.message) {
       const refined = refineFailureNotice(process)

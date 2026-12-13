@@ -9,7 +9,7 @@ import { ShaderStats } from '../src/shaderStats.ts'
 // Drive the real status and switch handlers without starting a native process.
 const main = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest)
 const names = ['wireEvents', 'resetLiveMetrics', 'updateShaderDrawer', 'handleProcessStatus',
-  'launchProcess', 'stopProcess', 'isBusyProcess', 'changePath']
+  'launchProcess', 'stopProcess', 'isBusyProcess', 'changePath', 'matchesShaderRun']
 const handlers = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 const script = new Script(ts.transpileModule(handlers.map(node => node.getText(main)).join('\n'), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
@@ -20,8 +20,8 @@ async function fixture() {
   class HTMLInputElement {}
   const toggle = Object.assign(new HTMLInputElement(), { dataset: { afterShaders: 'play' } })
   const state = {
-    HTMLInputElement, ShaderStats, calls, toggle, tab: 'Play', process: undefined, playAfterShaders: undefined,
-    config: { paths: { gameDir: 'F:/first', larpExe: 'F:/first/vodka.exe' } },
+    HTMLInputElement, ShaderStats, calls, toggle, tab: 'Play', process: undefined, shaderRun: undefined, playAfterShaders: undefined,
+    config: { launch: { prepareMode: 'full' }, paths: { gameDir: 'F:/first', larpExe: 'F:/first/vodka.exe' } },
     ready: true, starting: false, stopping: false, modsBusy: false, runtimeBusy: false,
     updateInstalling: false, updateRevision: 0, pathStates: {}, cacheEdit: undefined,
     app: { addEventListener(type, handler) { events[type] = handler } },
