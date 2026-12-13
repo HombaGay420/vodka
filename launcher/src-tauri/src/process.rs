@@ -402,6 +402,13 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         );
     };
     child.env("LARP_SHADER_REPLACE", dir);
+    // Keep the diagnostic override for preparation and play. Preserve the
+    // existing hardware default (including its gameplay pipeline identity).
+    let ray_tracing = std::env::var_os("LARP_RT")
+        .or_else(|| (kind == Kind::Play).then(|| "hardware".into()));
+    if let Some(mode) = ray_tracing {
+        child.env("LARP_RT", mode);
+    }
     if kind == Kind::Shaders {
         return Ok(child);
     }
@@ -530,7 +537,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
 
     child
-        .env("LARP_RT", "hardware")
         .env(
             "LARP_SUBRENDER_WORKERS",
             launch.subrender_workers.to_string(),
@@ -2284,6 +2290,38 @@ mod tests {
                     assert_eq!(launch_env(&child, key), (!enabled).then(|| "0".into()));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn ray_tracing_override_reaches_play_and_shader_preparation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let game = root.join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+
+        let config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("vodka.exe"),
+                data_dir: root.join("data"),
+                cache_dir: root.join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let inherited = std::env::var_os("LARP_RT");
+        for (kind, expected) in [
+            (Kind::Play, inherited.clone().or_else(|| Some("hardware".into()))),
+            (Kind::Shaders, inherited),
+        ] {
+            let child = prepare_command(&config, root, kind).unwrap();
+            let rt = child.get_envs()
+                .find(|(key, _)| key.eq_ignore_ascii_case("LARP_RT"))
+                .and_then(|(_, value)| value.map(|mode| mode.to_owned()));
+            assert_eq!(rt, expected);
         }
     }
 
