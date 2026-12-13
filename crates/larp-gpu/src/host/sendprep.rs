@@ -247,13 +247,12 @@ impl Prefix {
         self.take_including(summaries, std::iter::empty);
     }
 
-    fn take_including<I>(&mut self, summaries: &[Summary], extra: impl Fn() -> I)
+    fn take_including<I>(&mut self, summaries: &[Summary], extra: impl FnOnce() -> I)
     where
         I: Iterator<Item = (usize, usize, usize)>,
     {
-        let writes = || summaries.iter().flat_map(|s| s.writes.iter().copied()).chain(extra());
-        super::join_ranges(&mut self.written, writes().map(|(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut self.by_copy, writes());
+        let writes = summaries.iter().flat_map(|s| s.writes.iter().copied()).chain(extra());
+        super::join_writes(&mut self.written, &mut self.by_copy, writes);
         super::join_ranges(
             &mut self.read,
             summaries.iter().flat_map(|s| s.reads.iter().map(|&(_, a, b, _)| (a, b))),
@@ -734,10 +733,15 @@ mod tests {
         }]);
         assert_eq!(prefix.written, [(10, 30)]);
         assert!(!meets_other(&prefix, 3, 10, 30));
-        super::super::join_writes(&mut prefix.written, &mut prefix.by_copy, [(0, 25, 45), (9, 80, 90)]);
+        // A one-shot source models the actual writes added during preparation.
+        let actual = vec![(0, 25, 45), (9, 80, 90), (7, 42, 42)];
+        prefix.take_including(&[Summary {
+            writes: vec![(9, 90, 95)],
+            ..Summary::default()
+        }], || actual.into_iter());
         prefix.take(&[Summary::default()]);
-        assert_eq!(prefix.written, [(10, 45), (80, 90)]);
-        assert_eq!(prefix.by_copy, [(0, 25, 45), (3, 10, 30), (9, 80, 90)]);
+        assert_eq!(prefix.written, [(10, 45), (80, 95)]);
+        assert_eq!(prefix.by_copy, [(0, 25, 45), (3, 10, 30), (9, 80, 95)]);
         assert!(meets_other(&prefix, 3, 25, 26));
         assert!(!meets_other(&prefix, 3, 24, 25));
     }
