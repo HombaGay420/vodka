@@ -445,6 +445,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         .map_or((0, 0), |([_, pooled, all], [_, taken])| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
     let [moved, moved_bytes, dropped, no_room] = crate::mips::compacted();
     let a = crate::hostmem::now();
+    let objects = crate::heaps::recycled_object_space();
     let pools = a
         .largest(crate::hostmem::Place::Card)
         .iter()
@@ -472,6 +473,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
+        reused_object_kept_mb = objects.map(|(_, kept)| mb(kept)),
+        reused_object_live_mb = objects.map(|(live, _)| mb(live)),
         "card memory summary"
     );
 }
