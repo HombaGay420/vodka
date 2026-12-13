@@ -98,11 +98,11 @@ pub(crate) enum Kind {
     CardTilesFixed = 4,
     /// Short-lived, fully initialized buffer objects only. Keep streaming
     /// churn out of the heaps pinned by long-lived copies and tiles.
-    CardObjects = 5,
+    CardObjects = KINDS,
 }
 
-/// How many [`Kind`]s there are.
-const KINDS: usize = 6;
+/// Regular heap kinds, followed by one optional object reuse pool.
+const KINDS: usize = 5;
 
 /// A heap's size on a card with under [`SMALL_CARD`] of its own memory. A
 /// heap goes back only when every piece of it is free, and the buffers a
@@ -206,19 +206,20 @@ impl Growth {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([const { Pool { heaps: Vec::new(), growth: Growth::Ready } }; KINDS]);
+const POOL_COUNT: usize = Kind::CardObjects as usize + 1;
+static POOLS: Mutex<[Pool; POOL_COUNT]> = Mutex::new([const { Pool { heaps: Vec::new(), growth: Growth::Ready } }; POOL_COUNT]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; POOL_COUNT]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // Adapted from iPixzl/larp's upload burst handling. Keep VODKA's
 // independent heap kinds, variable sizes and card pressure policy.
-static GROWTH: [Mutex<()>; KINDS] = [const { Mutex::new(()) }; KINDS];
+static GROWTH: [Mutex<()>; POOL_COUNT] = [const { Mutex::new(()) }; POOL_COUNT];
 // Foreground uploads and the speculative worker share one bounded gate.
 // It is independent of the texture arena, which itself needs upload heaps.
 static UPLOAD_GROWTH: crate::refill::Refill = crate::refill::Refill::new();
@@ -493,7 +494,7 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
         if !h.empty() {
             return;
         }
-        if matches!(kind, Kind::Card | Kind::CardObjects) || retain {
+        if kind.on_card() || retain {
             h.empty_since = Some(crate::host::now_ms());
         }
         if retain && pool.heaps.iter().flatten().filter(|h| h.empty()).count() <= UPLOAD_LIMIT {
@@ -507,6 +508,38 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     release(kind, released);
+}
+
+/// Bytes still occupied and total bytes retained in the object pool.
+fn object_bytes(pool: &Pool) -> (u64, u64) {
+    pool.heaps.iter().flatten().fold((0, 0), |(live, kept), h| {
+        (live + (h.size - h.free_bytes), kept + h.size)
+    })
+}
+
+/// Skip the optional summary on contention and when no such heap has been made.
+pub(crate) fn recycled_object_space() -> Option<(u64, u64)> {
+    let pools = POOLS.try_lock().ok()?;
+    let pool = &pools[Kind::CardObjects as usize];
+    (!pool.heaps.is_empty()).then(|| object_bytes(pool))
+}
+
+/// The optional reuse pool has its own growth cap. Keep its spare if
+/// growth is temporarily unavailable, or allocation holds the lock.
+fn trim_object_spare(now: u64) {
+    let spare = {
+        let Ok(mut pools) = POOLS.try_lock() else { return };
+        let pool = &mut pools[Kind::CardObjects as usize];
+        if !pool.growth.allowed(now) {
+            return;
+        }
+        pool.heaps.iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|h| {
+                h.empty() && h.empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
+            }))
+            .and_then(Option::take)
+    };
+    release(Kind::CardObjects, spare);
 }
 
 fn release(kind: Kind, released: Option<Heap>) {
@@ -529,34 +562,14 @@ pub(crate) fn trim_idle_card_spare() {
         return;
     }
     let now = crate::host::now_ms();
-    let (released, objects) = {
+    trim_object_spare(now);
+    let released = {
         let mut pools = pools();
-        let take_idle = |pool: &mut Pool| {
-            pool.heaps.iter_mut()
-                .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
-                .and_then(Option::take)
-        };
-        let released = take_idle(&mut pools[Kind::Card as usize]);
-        let pool = &mut pools[Kind::CardObjects as usize];
-        let objects = if pool.growth.allowed(now) { take_idle(pool) } else { None };
-        (released, objects)
+        pools[Kind::Card as usize].heaps.iter_mut()
+            .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
+            .and_then(Option::take)
     };
     release(Kind::Card, released);
-    release(Kind::CardObjects, objects);
-}
-
-/// Bytes still occupied and total bytes retained in the object pool.
-fn object_bytes(pool: &Pool) -> (u64, u64) {
-    pool.heaps.iter().flatten().fold((0, 0), |(live, kept), h| {
-        (live + (h.size - h.free_bytes), kept + h.size)
-    })
-}
-
-/// Skip the optional summary on contention and when no such heap has been made.
-pub(crate) fn recycled_object_space() -> Option<(u64, u64)> {
-    let pools = POOLS.try_lock().ok()?;
-    let pool = &pools[Kind::CardObjects as usize];
-    (!pool.heaps.is_empty()).then(|| object_bytes(pool))
 }
 
 #[cfg(test)]
@@ -646,7 +659,7 @@ mod tests {
         assert!(!Kind::Upload.on_card() && !Kind::ReadBack.on_card() && !Kind::Shared.on_card());
         assert!(matches!(Kind::CardTilesFixed.place(), crate::hostmem::Place::Card));
         assert!(Kind::CardObjects.on_card());
-        assert_eq!(Kind::CardObjects as usize, KINDS - 1);
+        assert_eq!(Kind::CardObjects as usize, POOL_COUNT - 1);
         assert_eq!(heap_size_of(Kind::CardObjects), 16 << 20);
         assert_eq!(heap_size_of(Kind::CardTilesFixed), FIXED_TILE_HEAP);
         assert_eq!(heap_size_of(Kind::Card), heap_size());
