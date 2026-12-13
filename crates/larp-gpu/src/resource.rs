@@ -2335,10 +2335,13 @@ fn host_texture(
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
     let pooled = std::cell::Cell::new(false);
-    let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
-    // Try once, before the existing committed path and its format retries.
-    // An alias-pool placement, even a refused one, keeps its old fallback.
-    if target_object && in_pool.is_none() && d.flags & TARGET != 0 && placedrt::enabled()
+    let placement = if at != 0 {
+        crate::poolheap::texture(at, &plain)
+    } else {
+        crate::poolheap::Placement::Independent
+    };
+    // A failed shared lookup and a refused placement both stay committed.
+    if target_object && placement.independent() && d.flags & TARGET != 0 && placedrt::enabled()
         && let Some(t) = placedrt::make(
             device, &plain, &desc1, state,
             clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()), &casts,
@@ -2361,7 +2364,7 @@ fn host_texture(
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
         let mut texture: Option<ID3D12Resource> = None;
-        if let Some(place) = &in_pool {
+        if let crate::poolheap::Placement::Shared(place) = &placement {
             let offset = match place {
                 crate::poolheap::Where::Placed(_, offset) => *offset,
                 crate::poolheap::Where::Tiled(..) => 0,

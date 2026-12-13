@@ -257,12 +257,44 @@ pub(crate) fn gone(object: usize, address: usize) {
     }
 }
 
+/// Only an independent resource may try an alternative to committed
+/// allocation. A member of an active pool keeps the committed fallback
+/// even if layout or heap selection failed before the host placement call.
+pub(crate) enum Placement<T> {
+    Independent,
+    CommittedFallback,
+    Shared(T),
+}
+
+impl<T> Placement<T> {
+    pub(crate) fn independent(&self) -> bool {
+        matches!(self, Self::Independent)
+    }
+}
+
+fn select_placement<T>(
+    range: Option<(usize, usize)>,
+    sharing: impl FnOnce() -> bool,
+    find: impl FnOnce((usize, usize)) -> Option<T>,
+) -> Placement<T> {
+    let Some(range) = range else { return Placement::Independent };
+    // With sharing disabled the host deliberately allocates each resource
+    // separately. There is no shared placement to fall back from.
+    if !sharing() {
+        return Placement::Independent;
+    }
+    match find(range) {
+        Some(place) => Placement::Shared(place),
+        None => Placement::CommittedFallback,
+    }
+}
+
 /// Where the host copy of the texture at `address`, of host description
-/// `desc`, goes: placed in a heap or reserved with its tiles mapped
-/// (larpcity/larp#5693). `None`: it is made with memory of its own.
-pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
+/// `desc`, goes. The shared case uses a placed texture or a reserved one
+/// with its tiles mapped (larpcity/larp#5693).
+pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Placement<Where> {
     let found = place(address, desc);
-    if found.is_some() {
+    if matches!(found, Placement::Shared(_)) {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
     }
     found
@@ -271,11 +303,9 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Wher
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB) (larpcity/larp#5693).
 pub(crate) fn buffer_where(address: usize, size: u64) -> Option<Where> {
-    let found = place(address, &buffer_desc(size));
-    if found.is_some() {
-        COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
-    }
-    found
+    let Placement::Shared(found) = place(address, &buffer_desc(size)) else { return None };
+    COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
+    Some(found)
 }
 
 /// A placement the host refused: the caller made the copy on its own.
@@ -324,11 +354,13 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
-fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
-    let range = crate::regions::pool_range_of(address)?;
-    if !crate::cardmem::share_pool() {
-        return None;
-    }
+fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Placement<Where> {
+    select_placement(crate::regions::pool_range_of(address), crate::cardmem::share_pool, |range| {
+        place_in_pool(address, desc, range)
+    })
+}
+
+fn place_in_pool(address: usize, desc: &D3D12_RESOURCE_DESC, range: (usize, usize)) -> Option<Where> {
     let placement = crate::regions::pool_placements();
     let mut g = state();
     let s = g.as_mut()?;
@@ -1150,6 +1182,33 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
         (common.min(bytes) as u128 * size as u128 / bytes.max(1) as u128) as u64
     };
     scaled(bytes_a, size_a).min(scaled(bytes_b, size_b))
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::{Placement, select_placement};
+
+    #[test]
+    fn a_failed_shared_lookup_keeps_the_committed_fallback() {
+        let pool = (0x10000, 0x30000);
+        let failed = select_placement(Some(pool), || true, |range| {
+            assert_eq!(range, pool);
+            None::<usize>
+        });
+        assert!(!failed.independent());
+        assert!(matches!(failed, Placement::CommittedFallback));
+
+        let shared = select_placement(Some(pool), || true, |_| Some(17));
+        assert!(!shared.independent());
+        assert!(matches!(shared, Placement::Shared(17)));
+    }
+
+    #[test]
+    fn outside_or_deliberately_unshared_targets_stay_independent() {
+        let skip = |_| -> Option<usize> { panic!("unexpected pool lookup") };
+        assert!(select_placement(None, || panic!("outside the pool"), skip).independent());
+        assert!(select_placement(Some((0x10000, 0x30000)), || false, skip).independent());
+    }
 }
 
 #[cfg(test)]
