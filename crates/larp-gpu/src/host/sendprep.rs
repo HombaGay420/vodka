@@ -244,9 +244,8 @@ struct Prefix {
 
 impl Prefix {
     fn take(&mut self, summaries: &[Summary]) {
-        let writes = || summaries.iter().flat_map(|s| s.writes.iter().copied());
-        super::join_ranges(&mut self.written, writes().map(|(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut self.by_copy, writes());
+        let writes = summaries.iter().flat_map(|s| s.writes.iter().copied());
+        super::join_writes(&mut self.written, &mut self.by_copy, writes);
         super::join_ranges(
             &mut self.read,
             summaries.iter().flat_map(|s| s.reads.iter().map(|&(_, a, b, _)| (a, b))),
@@ -633,17 +632,7 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
         // the card copies that preparation added.
         let mut p = Prefix::default();
         p.take(&call.summaries[call.bounds[g]..end]);
-        let more: Vec<(usize, usize, usize)> = back
-            .iter()
-            .flat_map(|(s, r)| {
-                let o = std::sync::Arc::as_ptr(s) as usize;
-                r.iter().map(move |&(a, b)| (o, a, b))
-            })
-            .chain(backs.iter().map(|&(a, b)| (0, a, b)))
-            .chain(super::closed_in_line(closed))
-            .collect();
-        super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut p.by_copy, more);
+        super::join_writes(&mut p.written, &mut p.by_copy, super::flight_writes(back, backs, closed));
         if let Some(why) = rest_reason(&p, rest) {
             add(DEP_UNSENT, 1);
             said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)));
@@ -717,6 +706,23 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_writes_keep_owner_boundaries_when_actual_ranges_extend_the_prefix() {
+        let mut prefix = Prefix::default();
+        prefix.take(&[Summary {
+            writes: vec![(3, 10, 20), (3, 20, 30), (8, 30, 30)],
+            ..Summary::default()
+        }]);
+        assert_eq!(prefix.written, [(10, 30)]);
+        assert!(!meets_other(&prefix, 3, 10, 30));
+        super::super::join_writes(&mut prefix.written, &mut prefix.by_copy, [(0, 25, 45), (9, 80, 90)]);
+        prefix.take(&[Summary::default()]);
+        assert_eq!(prefix.written, [(10, 45), (80, 90)]);
+        assert_eq!(prefix.by_copy, [(0, 25, 45), (3, 10, 30), (9, 80, 90)]);
+        assert!(meets_other(&prefix, 3, 25, 26));
+        assert!(!meets_other(&prefix, 3, 24, 25));
+    }
 
     #[test]
     fn only_heavy_batches_are_split_at_title_list_boundaries() {
