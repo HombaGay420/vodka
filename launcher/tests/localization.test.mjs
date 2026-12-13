@@ -535,3 +535,14 @@ test('key capture distinguishes numpad digits and respects layout letters', () =
     ['KeyW', 'ц', 'W'], ['NumpadEnter', 'Enter', 'Enter'],
   ]) assert.equal(token({ code, key }), expected, code)
 })
+
+test('ultrawide hides estimates only when the runtime selects the output', () => {
+  for (const profile of ['series-s', 'series-x']) {
+    for (const size of ['default', '1280x720', '1664x936', '1920x1080', '2560x1440', '3840x2160']) {
+      assert.equal(renderDimensions(profile, size, 'quality', 'dlss', true, true), '')
+      assert.ok(renderDimensions(profile, size, 'quality', 'dlss', true, false))
+    }
+    assert.equal(renderDimensions(profile, '3440x1440', 'balanced', 'dlss', true, true), '2000×832')
+    assert.equal(renderDimensions(profile, '2560x1080', 'ultra quality', 'dlss', true, true), '1968×832')
+  }
+})
