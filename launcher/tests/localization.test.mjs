@@ -141,6 +141,42 @@ test('PlayStation input uses one localized select and preserves effects while SD
   }
 })
 
+test('Graphics exposes only supported anisotropy levels and keeps texture mip bias', async () => {
+  const field = launchFields.find(f => f.key === 'anisotropy')
+  assert.equal(graphicsTabFields.filter(key => key === field.key).length, 1)
+  assert.equal(field.control, 'select')
+  assert.deepEqual(field.choices, [['default', 'Default'], ['2', '2×'], ['4', '4×'], ['8', '8×'], ['16', '16×']])
+  function launchFieldState(launch) {
+    const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
+    const names = ['renderLaunchFieldRow', 'getFieldDimState', 'isLaunchModified', 'handleLaunchInput', 'launchChoiceLabel']
+    const functions = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+    const config = { launch }
+    const state = {
+      config, boot: { defaultLaunch: { ...config.launch } }, launchFields, getLanguage,
+      t, esc, tx: (...args) => esc(t(...args)), icons: {},
+      HTMLInputElement: class {}, isNvidiaGpu: () => false, settingValue: () => 'default',
+      setLaunchOptionValue(key, value) { config.launch[key] = value },
+    }
+    runInNewContext(ts.transpileModule(functions.map(node => node.getText()).join('\n'), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+    }).outputText, state)
+    return state
+  }
+  const state = launchFieldState({ anisotropy: 'default', mipBias: -0.5 })
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') assert.notEqual(t(field.label), field.label, code)
+    for (const [value, label] of field.choices) {
+      state.handleLaunchInput({ value, reportValidity: () => true }, field.key)
+      const html = state.renderLaunchFieldRow(field)
+      assert.match(html, /<select [^>]*data-option="anisotropy">/)
+      assert.ok(html.includes('LARP_ANISOTROPY'), code)
+      assert.ok(html.includes('<option value="' + value + '" selected>' + esc(t(label)) + '</option>'), code)
+      assert.deepEqual(state.config.launch, { anisotropy: value, mipBias: -0.5 })
+    }
+  }
+})
+
 test('Graphics groups the F9 size with its switch and translates both the label and hint', async () => {
   assert.equal(graphicsTabFields.filter(key => key === 'panel_scale').length, 1)
   assert.equal(graphicsTabFields[graphicsTabFields.indexOf('perfOverlay') + 1], 'panel_scale')
@@ -256,7 +292,7 @@ function requiredMessages() {
   for (const match of settings.matchAll(/(?:label: |untested\("[^"]+", )"([^"]+)"/g)) required.add(match[1])
   for (const match of read('../src-tauri/src/runtimes.rs').matchAll(/detail: "([^"]+)"/g)) required.add(match[1])
   // Native diagnostics and status messages that reach the UI without a frontend literal.
-  const nativeSources = ['main', 'process', 'runtimes', 'pcsetup', 'save_import']
+  const nativeSources = ['main', 'process', 'runtimes', 'pcsetup', 'save_import', 'config']
     .map(name => read('../src-tauri/src/' + name + '.rs')).join('\n')
   for (const message of [
     "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets).",
@@ -266,6 +302,7 @@ function requiredMessages() {
     "Installing verified files",
     "Another launcher operation is in progress",
     "Stop the current operation before importing saves.",
+    "Choose Default, 2×, 4×, 8× or 16× for anisotropic filtering.",
     "Choose a save folder separate from the current VODKA saves.",
     "Backup already exists. Please retry the import.",
     "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.",

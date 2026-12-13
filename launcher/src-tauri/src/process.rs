@@ -402,6 +402,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         );
     };
     child.env("LARP_SHADER_REPLACE", dir);
+    if config.launch.anisotropy != DEFAULT {
+        child.env("LARP_ANISOTROPY", &config.launch.anisotropy);
+    }
     if kind == Kind::Shaders {
         return Ok(child);
     }
@@ -1928,6 +1931,39 @@ mod tests {
     }
 
     #[test]
+    fn anisotropy_matches_play_and_preparation_without_clearing_overrides() {
+        const KEY: &str = "LARP_ANISOTROPY";
+        assert!(!is_managed_larp_env(KEY));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let game = root.join("game files");
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("vodka.exe"),
+                data_dir: root.join("data"),
+                cache_dir: root.join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for level in [DEFAULT, "2", "4", "8", "16", DEFAULT] {
+            config.launch.anisotropy = level.into();
+            for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
+                let child = prepare_command(&config, root, kind).unwrap();
+                let assignment = child.get_envs()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(KEY))
+                    .map(|(_, value)| value);
+                let set = kind != Kind::Profile && level != DEFAULT;
+                assert_eq!(assignment, set.then_some(Some(std::ffi::OsStr::new(level))), "{kind:?}");
+            }
+        }
+    }
+
+    #[test]
     fn shader_progress_accepts_both_cli_formats() {
         assert_eq!(progress("PROGRESS 4/12 compiling"), Some((4, 12)));
         assert_eq!(
@@ -2125,7 +2161,7 @@ mod tests {
     }
 
     /// These overrides pass through unless the user explicitly selects a mode.
-    const OPTIONAL_OVERRIDES: &[&str] = &["LARP_D3D12_DRED", "LARP_DUALSENSE", "LARP_DS_SDL"];
+    const OPTIONAL_OVERRIDES: &[&str] = &["LARP_ANISOTROPY", "LARP_D3D12_DRED", "LARP_DUALSENSE", "LARP_DS_SDL"];
 
     /// Every `"LARP_*"` key literal in `prepare_command`'s source, so a key added there later
     /// without adding it to [`MANAGED_LARP_ENV_KEYS`] fails this test.
@@ -2205,6 +2241,7 @@ mod tests {
         launch.kept_mips_mb = Some(1024);
         launch.dstorage_cache_gb = Some(4);
         launch.gpu_crash_diagnostics = true;
+        launch.anisotropy = "8".into();
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
             .get_envs()
@@ -2218,6 +2255,7 @@ mod tests {
             "LARP_MIP_BIAS",
             "LARP_KEPT_MIPS_MB",
             "LARP_DSTORAGE_CACHE_GB",
+            "LARP_ANISOTROPY",
             "LARP_D3D12_DRED",
             "LARP_DUALSENSE",
             "LARP_DS_SDL",
