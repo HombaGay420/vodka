@@ -217,11 +217,11 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |
 | `LARP_HOST_RAM_FLOOR_MB=768` | Skip new optional GPU copies when free system memory drops below 768 MiB. Off by default. Host copies may take more memory and run slower. |
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
-| `LARP_CLASSIFIER_UINT=1` | Try typed tile flags in three shadow and raster classifiers when comparing rectangular shading artifacts on Radeon. Off by default. This option has caused missing shadows on RTX 5060. Unset or set to `0` and restart to disable it. |
-| `LARP_SHADOW_LANE_PAIRS=1` | Experiment with paired lanes in two tiled cascade shadow shaders on native Windows with fixed Wave32 NVIDIA hardware. Compare frame times and shadows on foliage and fences at the same camera position. On translation, look for `tiled cascade shadow translation` and `paired=true`. Unset or set to `0` and restart to restore the default. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
 | `LARP_LAZY_PIPELINES=1` | Skip replay of the full pipeline list. Compute, bake, cull and previously used graphics pipelines still load at startup. Leave Lazy Pipeline Compilation off for the smoothest first visit to a scene. |
+| `LARP_CLASSIFIER_UINT=1` | Try typed tile flags in three shadow and raster classifiers when comparing rectangular shading artifacts on Radeon. Off by default. This option has caused missing shadows on RTX 5060. Unset or set to `0` and restart to disable it. |
+| `LARP_SHADOW_LANE_PAIRS=1` | Experiment with paired lanes in two tiled cascade shadow shaders on native Windows with fixed Wave32 NVIDIA hardware. Compare frame times and shadows on foliage and fences at the same camera position. On translation, look for `tiled cascade shadow translation` and `paired=true`. Unset or set to `0` and restart to restore the default. |
 | `LARP_PIPELINE_BANNER=startup` | Show compilation progress only during startup. The launcher's hide option still takes precedence. |
 | `LARP_KEEP_GRAPHICS_PIPELINES=base` | Keep extra base pipelines in RAM. `all` adds quad variants. Both can increase startup time and memory use. Extra retention stops below 4 GiB of physical or commit headroom. Leave unset for selective preloading. |
 | `LARP_RR_PREWARM_SR=0` | Skip early creation of the fallback upscaler on high-memory GPUs. |
