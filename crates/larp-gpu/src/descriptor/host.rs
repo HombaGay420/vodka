@@ -4340,6 +4340,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recording_a_heap_pick_rereads_the_live_descriptor_generation() {
+        #[repr(align(16))]
+        struct Slot([u32; 8]);
+        let changed = Mutex::default();
+        for generation in [3, 4] {
+            let slot = Slot([VIEW_TAG, 9, generation, 0, 0, 0, 0, 0]);
+            let mut pass = HeapPassChange::new(&changed, 7);
+            queue_buffer_change(&changed, 7, true, Some(&mut pass));
+            pass.published = Some(([VIEW_TAG, 9, 3], 123));
+            pass.recorded(slot.0.as_ptr() as u64, Some((Some(9), 123)));
+            assert_eq!(changed.lock().unwrap().remove(&7), generation != 3);
+        }
+    }
+
+    #[test]
     fn heap_walk_retries_unpublished_or_mismatched_buffer_picks() {
         let retries = |record, published: bool, picked, current| {
             let changed = Mutex::default();
