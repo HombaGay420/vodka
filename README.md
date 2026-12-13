@@ -217,6 +217,7 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |
 | `LARP_HOST_RAM_FLOOR_MB=768` | Skip new optional GPU copies when free system memory drops below 768 MiB. Off by default. Host copies may take more memory and run slower. |
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
+| `LARP_GUARD_RT_DISPATCH=1` | Off by default. Bound indirect work for selected lighting programs, including `7a071f906f98311b` in [#1462](https://github.com/skuza-oss/vodka/issues/1462). Compare the same scene with the variable unset. A guard log confirms recording only. The extra pass can cost GPU time or reduce lighting work. The types logged for a dropped signature do not contain live group counts. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
 | `LARP_LAZY_PIPELINES=1` | Skip replay of the full pipeline list. Compute, bake, cull and previously used graphics pipelines still load at startup. Leave Lazy Pipeline Compilation off for the smoothest first visit to a scene. |
