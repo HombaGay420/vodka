@@ -717,22 +717,17 @@ impl Texel {
     }
 }
 
-// Only 256 display values can occur in an overlay channel. Preserve
-// the same transfer function and half conversion as the scalar path.
-fn linear_half_table() -> &'static [u16; 256] {
-    static TABLE: OnceLock<[u16; 256]> = OnceLock::new();
-    TABLE.get_or_init(|| std::array::from_fn(|i| {
-        let c = i as f32 / 255.0;
-        half(if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) })
-    }))
-}
-
 #[test]
 fn float_overlay_table_matches_each_display_value() {
+    let picture = Picture { width: 256, height: 1, pixels: (0..=u8::MAX).map(|v| [v; 3]).collect() };
+    let mut output = [[0u16; 4]; 256];
+    // SAFETY: one tightly packed row of 256 RGBA16F texels.
+    unsafe { encode(&picture, Texel::Rgba16f, output.as_mut_ptr().cast(), 256 * 8) };
     for v in 0..=u8::MAX {
         let c = f32::from(v) / 255.0;
         let linear = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
-        assert_eq!(linear_half_table()[v as usize], half(linear));
+        let channel = half(linear);
+        assert_eq!(output[v as usize], [channel, channel, channel, half(1.0)]);
     }
 }
 
@@ -760,7 +755,19 @@ fn half(v: f32) -> u16 {
 pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
     let pq = (texel == Texel::Rgb10a2 && crate::hdr::hdr_active()).then(crate::hdr::paper_white);
     let mut pq_cache: std::collections::HashMap<[u8; 3], u32> = std::collections::HashMap::new();
-    let linear = (texel == Texel::Rgba16f).then(linear_half_table);
+    let linear = |v: u8| {
+        let c = f32::from(v) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    // Only 256 display values can occur in an overlay channel.
+    static TABLE: OnceLock<[u16; 256]> = OnceLock::new();
+    let linear = (texel == Texel::Rgba16f).then(|| {
+        TABLE.get_or_init(|| std::array::from_fn(|i| half(linear(i as u8))))
+    });
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
