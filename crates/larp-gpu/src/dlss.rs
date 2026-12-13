@@ -2116,10 +2116,22 @@ mod tests {
     }
 
     #[test]
+    fn auto_waits_for_the_first_upscaler_selection_before_blocking_frame_generation() {
+        let auto = super::DEFAULT;
+        let selected = |backend: u32| (u64::from(backend) << super::UPSCALER_SHIFT) | u64::from(QUALITY.to_bits());
+        // Before probing finishes, no ready backend does not imply TAAU.
+        assert!(!super::taau_for(super::NOT_TAKEN, auto));
+        // Once the title has received a backend, that answer wins over Auto.
+        assert!(super::taau_for(selected(OWN), auto));
+        for backend in [DLSS, FSR, XESS] {
+            assert!(!super::taau_for(selected(backend), auto));
+        }
+    }
+
+    #[test]
     fn taau_blocks_frame_generation_only_while_selected() {
         let selected = |backend: u32| (u64::from(backend) << super::UPSCALER_SHIFT) | u64::from(QUALITY.to_bits());
         assert!(super::taau_for(super::NOT_TAKEN, OWN));
-        assert!(!super::taau_for(super::NOT_TAKEN, super::DEFAULT));
         for backend in [DLSS, FSR, XESS] {
             assert!(!super::taau_for(super::NOT_TAKEN, backend));
             // Neither direction of a pending F10 change takes effect early.
