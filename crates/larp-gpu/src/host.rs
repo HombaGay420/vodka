@@ -1889,7 +1889,7 @@ fn hardware_adapter(desc: &DXGI_ADAPTER_DESC1) -> bool {
         && (desc.VendorId, desc.DeviceId) != (0x1414, 0x8c)
 }
 
-type SelectedDevice = (ID3D12Device, IDXGIAdapter1, DXGI_ADAPTER_DESC1);
+type SelectedDevice = (ID3D12Device, IDXGIAdapter1, DXGI_ADAPTER_DESC1, Option<D3D12_FEATURE_DATA_ARCHITECTURE1>);
 
 /// Use the launcher's high-performance ordering. Older DXGI and some
 /// Wine versions only provide EnumAdapters1, in display order. Prefer
@@ -1923,7 +1923,10 @@ fn select_device(usage: HostUse) -> windows::core::Result<SelectedDevice> {
     let mut last_error = None;
     let usable = adapters.into_iter().filter_map(|(adapter, desc)| {
         match checked_device(&adapter, desc.VendorId, usage) {
-            Ok((device, integrated)) => Some(((device, adapter, desc), integrated)),
+            Ok((device, arch)) => {
+                let integrated = arch.as_ref().is_some_and(|a| a.UMA.as_bool());
+                Some(((device, adapter, desc, arch), integrated))
+            }
             Err(error) => {
                 tracing::warn!(vendor = desc.VendorId, device = desc.DeviceId, %error, "host device: skipping unsupported adapter");
                 last_error = Some(error);
@@ -1965,7 +1968,7 @@ fn checked_device(
     adapter: &IDXGIAdapter1,
     vendor: u32,
     usage: HostUse,
-) -> windows::core::Result<(ID3D12Device, bool)> {
+) -> windows::core::Result<(ID3D12Device, Option<D3D12_FEATURE_DATA_ARCHITECTURE1>)> {
     if vendor == 0x10de {
         // NVIDIA's interposers and profile must be ready before its device.
         static PREPARE: std::sync::Once = std::sync::Once::new();
@@ -1991,10 +1994,11 @@ fn checked_device(
         }
         enhanced_barriers(&device)?;
         let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
-        let integrated = device
+        let architecture = device
             .CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, (&raw mut arch).cast(), size_of_val(&arch) as u32)
-            .is_ok() && arch.UMA.as_bool();
-        Ok((device, integrated))
+            .ok()
+            .map(|()| arch);
+        Ok((device, architecture))
     }
 }
 
@@ -2028,7 +2032,7 @@ pub(crate) fn amd_test_device() -> windows::core::Result<ID3D12Device> {
                 desc.SharedSystemMemory >> 20,
                 desc.AdapterLuid
             );
-            let (device, integrated) =
+            let (device, architecture) =
                 checked_device(&adapter, desc.VendorId, HostUse::ShaderPreparation)?;
             assert_eq!(device.GetAdapterLuid(), desc.AdapterLuid);
             let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
@@ -2049,7 +2053,10 @@ pub(crate) fn amd_test_device() -> windows::core::Result<ID3D12Device> {
                 (&raw mut mesh).cast(),
                 size_of_val(&mesh) as u32,
             )?;
-            assert_eq!(integrated, arch.UMA.as_bool());
+            let integrated = arch.UMA.as_bool();
+            let selected = architecture.expect("architecture reported by the selected adapter");
+            assert_eq!(selected.UMA.as_bool(), integrated);
+            assert_eq!(selected.CacheCoherentUMA.as_bool(), arch.CacheCoherentUMA.as_bool());
             eprintln!(
                 "Passed FL 12.0, SM 6.6, enhanced barriers, Device10 and CommandList7 checks; \
                  UMA={integrated}, cache-coherent UMA={}, DXR tier={}.{}, mesh shaders={}",
@@ -2140,7 +2147,7 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
                 ),
             }
         }
-        let (device, selected, desc) = select_device(usage)?;
+        let (device, selected, desc, architecture) = select_device(usage)?;
         let adapter = selected.cast::<IDXGIAdapter3>().ok();
         let nvidia = desc.VendorId == 0x10de;
         let amd = desc.VendorId == 0x1002;
@@ -2166,6 +2173,15 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             vram_mib = desc.DedicatedVideoMemory >> 20,
             rdna2,
             "host device: selected hardware adapter"
+        );
+        // DXGI's shared memory figure is a capacity, not extra dedicated
+        // VRAM. Keep an unavailable architecture distinct from non-UMA.
+        tracing::info!(
+            architecture_known = architecture.is_some(),
+            uma = architecture.as_ref().map(|a| a.UMA.as_bool()),
+            cache_coherent_uma = architecture.as_ref().map(|a| a.CacheCoherentUMA.as_bool()),
+            shared_system_mib = desc.SharedSystemMemory >> 20,
+            "host device: adapter memory architecture"
         );
         if nvidia {
             if usage.needs_streamline(crate::xefg::on()) {
