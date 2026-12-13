@@ -134,6 +134,12 @@ Use the top row of number keys. Release the number to keep that pressure, then r
 
 - **Live hotkeys:** `F5` Force On-Foot toggle · `F6` cursor lock/unlock · `F7` First-Person View · `F8` cycle vehicle camera auto-center (`auto` 1.5 s / `off` / `on`) · `[` / `]` live AimSensitivity · `F9` performance HUD · `F10` settings & live Controls · `Alt+Enter` borderless fullscreen toggle.
 
+### HDR UI brightness
+
+With HDR10 active, use **Settings → Graphics → HDR UI brightness** in the launcher or **F10 → Picture → HDR UI brightness** in game. The default is 150 nits. Try 203 if the UI looks dim. F10 applies the choice immediately to VODKA overlays and the separate SDR HUD plane. A HUD already drawn into the scene follows the game's exposure. SDR output and the HDR10 switch stay unchanged.
+
+The `[picture]` setting `hdr_paper_white = 203` selects the same preset. Use `default` to reset. The launch override `LARP_HDR_PAPER_WHITE` still takes precedence, accepts decimal values and clamps to 80–500 nits. The older `DARNER_HDR_PAPER_WHITE` works when the primary variable is absent.
+
 ### Post-Processing & Screen Effects
 
 In **Settings → Graphics → Post-Processing & Screen Effects** (also in `settings.ini` and the in-game `F10` menu), you can toggle:
