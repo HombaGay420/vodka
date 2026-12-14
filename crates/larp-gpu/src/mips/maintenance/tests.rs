@@ -309,7 +309,7 @@ fn heap_ranks_preserve_first_match_and_sparse_order() {
 #[test]
 fn indexed_candidates_keep_aliases_together_at_the_first_rank() {
     let (m, source, _) = fixture(3, false);
-    let lock = Mutex::new(Some(m));
+    let lock = RwLock::new(Some(m));
     let mut heaps = [99; COMPACT_HEAPS];
     assert!(candidates(&lock, &heaps, Caller::Worker).unwrap().is_empty());
     heaps[17] = source.heap();
