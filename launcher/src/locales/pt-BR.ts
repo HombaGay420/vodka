@@ -1205,6 +1205,7 @@ export default {
   "Ultrawide": "Ultrawide",
   "Universal FSR": "FSR universal",
   "Unknown": "Desconhecido",
+  "Unlimited": "Ilimitado",
   "Unlock Native DLSS Frame Generation": "Desbloquear geração de quadros nativa do DLSS",
   "Untested Title Graphics": "Opções gráficas do jogo ainda não testadas",
   "Up": "Para cima",
