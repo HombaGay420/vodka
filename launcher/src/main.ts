@@ -3345,7 +3345,13 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
     await invoke<void>('start_process', { config, kind, changes: {} })
   } catch (error) {
     telemetry.startedAt = null
-    setNotice(error, true)
+    if (error === 'missing-agility-core') {
+      setNotice(`Missing or empty Agility SDK file (D3D12\\D3D12Core.dll) — ${config.paths.larpExe}`, true, [
+        { label: 'Open Runtimes', action: 'notice-open-runtimes', primary: true },
+      ])
+    } else {
+      setNotice(error, true)
+    }
   } finally {
     starting = false
     updateChrome()
