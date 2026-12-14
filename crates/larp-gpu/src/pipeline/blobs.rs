@@ -108,7 +108,28 @@ fn entry_folder() -> Option<&'static EntryFolder> {
             })
         }));
     }
-    windows_entries(dir, &ENTRIES, crate::host::pipeline_cache_adapter())
+    native_entries(
+        dir,
+        &ENTRIES,
+        std::env::var("LARP_SCOPED_PSO_CACHE").ok().as_deref(),
+        crate::host::pipeline_cache_adapter,
+    )
+}
+
+// A legacy file must pass D3D12 creation before it can count as a scoped
+// warm-up hit. On a populated cache this can mean minutes of extra work.
+// Keep the shared v0.7.1 path unless the user opts into that migration.
+fn native_entries<'a>(
+    dir: &Path,
+    cache: &'a OnceLock<EntryFolder>,
+    scoped: Option<&str>,
+    adapter: impl FnOnce() -> Option<(u32, u32, Option<u64>)>,
+) -> Option<&'a EntryFolder> {
+    if scoped.map(str::trim) == Some("1") {
+        windows_entries(dir, cache, adapter())
+    } else {
+        Some(cache.get_or_init(|| EntryFolder::known(dir.join("blobs"))))
+    }
 }
 
 fn windows_entries<'a>(
@@ -1446,6 +1467,26 @@ mod tests {
     const DRIVER: u64 = (32 << 48) | (16 << 16) | 2140;
 
     #[test]
+    fn native_cache_migration_requires_explicit_opt_in() {
+        let root = Path::new("pipelines");
+        for value in [None, Some("0"), Some(""), Some("invalid")] {
+            let cache = OnceLock::new();
+            let folder = native_entries(root, &cache, value, || panic!("unexpected adapter query"))
+                .unwrap();
+            assert_eq!(folder.hint_dir(), Some(root.join("blobs").as_path()));
+            assert!(folder.legacy.is_none());
+        }
+        let cache = OnceLock::new();
+        assert!(native_entries(root, &cache, Some("1"), || None).is_none());
+        assert!(cache.get().is_none());
+        let folder = native_entries(root, &cache, Some(" 1 "), || {
+            Some((0x10de, 0x2705, Some(DRIVER)))
+        })
+        .unwrap();
+        assert_eq!(folder.path, root.join("blobs-10de-2705-32.0.16.2140"));
+    }
+
+    #[test]
     #[ignore = "requires a native Windows D3D12 hardware adapter, run separately with --exact"]
     fn windows_cache_identity_matches_the_live_device() {
         use windows::Win32::Graphics::Dxgi::*;
@@ -1503,7 +1544,13 @@ mod tests {
         std::fs::write(&file, &bytes)?;
 
         assert_eq!(current(), scoped);
-        assert!(DiskIndex::scan(&legacy).contains(&key));
+        let default_cache = OnceLock::new();
+        let shared = native_entries(&root, &default_cache, None, || {
+            Some((0x10de, 0x2705, Some(DRIVER)))
+        })
+        .unwrap();
+        assert!(DiskIndex::scan(shared.hint_dir().unwrap()).contains(&key));
+        assert!(!scoped.exists());
         assert!(!DiskIndex::scan(&current()).contains(&key));
         assert_ne!(folder(0x10de, 0x2705, DRIVER + 1), scoped);
         assert_ne!(folder(0x10de, 0x2706, DRIVER), scoped);
