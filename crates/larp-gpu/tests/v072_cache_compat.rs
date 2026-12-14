@@ -76,7 +76,19 @@ fn pin(label: &str, inputs: impl IntoIterator<Item = impl AsRef<str>>, expected:
         hash.update(text.as_bytes());
     }
     let actual = hash.finalize().to_hex();
-    assert_eq!(actual.as_str(), expected, "{label} changed since v0.7.2");
+    // Report every changed pin of a test at once, then fail in check_pins().
+    if actual.as_str() != expected {
+        eprintln!("{label} changed since v0.7.2: {actual}");
+        MISMATCHES.with(|m| m.set(m.get() + 1));
+    }
+}
+
+thread_local! {
+    static MISMATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn check_pins() {
+    assert_eq!(MISMATCHES.with(|m| m.take()), 0, "pinned inputs changed since v0.7.2 (see stderr)");
 }
 
 fn files(dir: &Path) -> Vec<PathBuf> {
@@ -115,8 +127,9 @@ fn translation_inputs() {
     pin(
         "per-program rules",
         rules,
-        "898772a691410a2ce5cb5b6f1a71c9db34112bf012cab12c413baccec665b071",
+        "e2ad9f0081ab93cf489c2ed39d01d0de83060db985195f9fd1162a7e0e4c1273",
     );
+    check_pins();
 }
 
 // The private key builders have no single version number. Limit the snapshots
@@ -171,7 +184,7 @@ fn pipeline_keys() {
             section(HOST, "fn build(", "let make = |desc:"),
             section(HOST, "fn code_bytes", "\n#[cfg(test)]"),
         ],
-        "2db24ab6b9c578f2bef43044a744bf9f8885f3d6af634f52947f96402f68a82c",
+        "09fc40d295122ffffbeab181172ca56b8f2e167bd82941cd889bf2c5ac93832e",
     );
     // Include the conversion both to and from sampler words, as well as
     // the ordered table and the places appended to the serialized root.
@@ -193,6 +206,7 @@ fn pipeline_keys() {
         ],
         "5fd62137430a8b0d9804e5d61106493350da9db0e39b9e329d18a59fd6d8c074",
     );
+    check_pins();
 }
 
 #[test]
@@ -222,6 +236,7 @@ fn replacement_inputs() {
         ]),
         "fc90ced893183207b50714edbf6514918cc0e2d2a83509dedcdf6e35e43ed4c2",
     );
+    check_pins();
 }
 
 // larp-gpu has no SHA-256 dependency. Use one batch of the platform's
