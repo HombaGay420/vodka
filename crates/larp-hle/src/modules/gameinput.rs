@@ -731,6 +731,8 @@ fn controller_only_keeps_overlay_keys_but_blocks_keyboard_and_fallback_input() {
     assert_eq!(poll(rest, &[0x25]), (rest, vec![]));
     assert_eq!(poll(rest, &[0x0d]), (rest, vec![]));
     assert_eq!(poll(rest, &[0x1b]), (rest, vec![])); // Escape
+    // Since v0.7.1 the closing hold keeps any input until one neutral poll.
+    assert_eq!(poll(rest, &[]), (rest, vec![]));
     assert_eq!(poll(host, &[]), (host, vec![]));
     assert!(!mnk::menu_open());
     assert!(!dir.join("bindings.ini").exists());
