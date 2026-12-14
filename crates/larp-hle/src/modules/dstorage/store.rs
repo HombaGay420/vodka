@@ -414,6 +414,9 @@ fn append_entry(
     append_with_checksum(store, files, entry, write_buf, |bytes| zlib_rs::crc32::crc32(0, bytes))
 }
 
+// Single-entry path kept for the record format tests. The writer uses
+// [`append_batch`], which also rejects over-cap records before the CRC.
+#[cfg(test)]
 fn append_with_checksum(
     store: &Store,
     files: &mut Files,
