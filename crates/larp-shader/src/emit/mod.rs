@@ -845,7 +845,10 @@ enum KillsGoOn {
     ByHost,
     /// Keep the host policy except on five reported AMD driver hangs.
     RdnaExclusions,
-    /// Leave at discard for the glass program in pickwatch and tinted car glass (#1926).
+    /// Keep the host policy except for the two glass programs in [`GLASS_DISCARD_PROGRAMS`]
+    /// (breakable windows and tinted car glass, #1926), which leave at the kill. The window
+    /// program is also one of [`RDNA_DISCARD_PROGRAMS`], so this mode is a narrower test of
+    /// the glass part of `rdna-exclusions`, not a separate fix.
     GlassExclusions,
     /// `0`, `off`, `none`, `false`, `no`.
     None,
@@ -868,6 +871,10 @@ const RDNA_DISCARD_PROGRAMS: [u64; 5] = [
     0xb375_6505_5f2f_7d3b,
     0xc10e_7d95_d826_6d2a,
 ];
+
+/// The glass programs `glass-exclusions` keeps leaving at the kill: breakable windows (also in
+/// [`RDNA_DISCARD_PROGRAMS`]) and tinted car glass (#1926).
+const GLASS_DISCARD_PROGRAMS: [u64; 2] = [0xb375_6505_5f2f_7d3b, 0xc5d4_ff74_b695_d1f2];
 
 /// [`KillsGoOn`] of a `LARP_KILLS_GO_ON` value, and the entries of a list that are no program
 /// hash and no word for every program, as written (for the log, [`kills_go_on_unread`]).
@@ -923,7 +930,7 @@ impl KillsGoOn {
     fn takes(&self, default: bool, hash: u64) -> bool {
         match self {
             KillsGoOn::ByHost => default,
-            KillsGoOn::GlassExclusions => default && !matches!(hash, 0xb375_6505_5f2f_7d3b | 0xc5d4_ff74_b695_d1f2),
+            KillsGoOn::GlassExclusions => default && !GLASS_DISCARD_PROGRAMS.contains(&hash),
             KillsGoOn::RdnaExclusions => default && !RDNA_DISCARD_PROGRAMS.contains(&hash),
             KillsGoOn::None => false,
             KillsGoOn::All => true,
