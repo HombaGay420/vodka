@@ -386,6 +386,22 @@ mod tests {
     use super::{Marks, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
 
     #[test]
+    fn extending_a_staged_copy_marks_the_next_stripe_until_completion() {
+        let marks = Marks::new(2 * SPAN);
+        marks.sent([(0, (2 * SPAN) as u64)].into_iter(), 0);
+        let at = SPAN - 6;
+        let mut len = 5u64;
+        marks.queued(at, at + len as usize);
+        assert_eq!(marks.check(SPAN, SPAN + 1, 4, 4), Verdict::InPlace);
+        let offset = super::super::extend_staged(at as u64, &mut len, 16, (SPAN - 2) as u64, 3, |a, b| marks.queued(a, b));
+        assert_eq!((offset, len), (Some(4), 7));
+        assert_eq!(marks.check(SPAN, SPAN + 1, 4, 4), Verdict::CopyPending);
+        marks.sent([(at as u64, len)].into_iter(), 5);
+        assert_eq!(marks.check(SPAN, SPAN + 1, 4, 5), Verdict::CopyPending);
+        assert_eq!(marks.check(SPAN, SPAN + 1, 5, 5), Verdict::InPlace);
+    }
+
+    #[test]
     #[ignore = "requires a D3D12 staging arena"]
     fn a_coalesced_copy_holds_every_stripe_it_grew_into() {
         // The feed and its direct marks are process-wide. Use a fresh feed,
