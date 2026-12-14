@@ -154,6 +154,7 @@ export default {
   "Review the PC checks in System.": "Просмотрите результаты проверок ПК в разделе «Система».",
   "LLVM aborted after an invalid cast (0xC0000409). Include launcher.log in your report.": "LLVM завершил работу из-за недопустимого приведения типа (0xC0000409). Приложите файл launcher.log к отчёту.",
   "The compiler ran out of memory.": "Компилятору не хватило памяти.",
+  "The compiler reported an internal error and stopped.": "Компилятор сообщил о внутренней ошибке и завершил работу.",
   "The crash occurred in a graphics driver or frame generation component.": "Сбой в видеодрайвере или компоненте генерации кадров.",
   "The crash occurred in the AMD shader compiler.": "Сбой компилятора шейдеров AMD.",
   "The game closed unexpectedly. The exit code alone does not explain why.": "Игра неожиданно закрылась. По одному коду выхода причину не определить.",

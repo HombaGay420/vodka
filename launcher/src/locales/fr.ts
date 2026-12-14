@@ -155,6 +155,7 @@ export default {
   "Review the PC checks in System.": "Consultez les contrôles du PC dans Système.",
   "LLVM aborted after an invalid cast (0xC0000409). Include launcher.log in your report.": "LLVM s’est arrêté après une conversion de type invalide (0xC0000409). Joins le fichier launcher.log à ton rapport.",
   "The compiler ran out of memory.": "Le compilateur a manqué de mémoire.",
+  "The compiler reported an internal error and stopped.": "Le compilateur a signalé une erreur interne et s’est arrêté.",
   "The crash occurred in a graphics driver or frame generation component.": "Le plantage s’est produit dans un pilote graphique ou un composant de génération d’images.",
   "The crash occurred in the AMD shader compiler.": "Le compilateur de shaders AMD a planté.",
   "The game closed unexpectedly. The exit code alone does not explain why.": "Le jeu s’est fermé de façon inattendue. Le code de sortie seul n’en indique pas la cause.",

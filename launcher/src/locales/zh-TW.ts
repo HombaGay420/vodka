@@ -158,6 +158,7 @@ export default {
   "Review the PC checks in System.": "請在「系統」中查看電腦檢查項目。",
   "LLVM aborted after an invalid cast (0xC0000409). Include launcher.log in your report.": "LLVM 因無效的型別轉換而中止（0xC0000409）。請在問題回報中附上 launcher.log。",
   "The compiler ran out of memory.": "編譯器的記憶體不足。",
+  "The compiler reported an internal error and stopped.": "編譯器回報內部錯誤並已停止運作。",
   "The crash occurred in a graphics driver or frame generation component.": "當機發生在顯示卡驅動程式或影格生成元件中。",
   "The crash occurred in the AMD shader compiler.": "AMD 著色器編譯器當機。",
   "The game closed unexpectedly. The exit code alone does not explain why.": "遊戲意外關閉。光憑結束代碼無法判斷原因。",

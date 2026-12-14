@@ -156,6 +156,7 @@ export default {
   "Review the PC checks in System.": "راجع فحوصات الكمبيوتر في «النظام».",
   "LLVM aborted after an invalid cast (0xC0000409). Include launcher.log in your report.": "توقف LLVM بسبب تحويل غير صالح للنوع (0xC0000409). أرفق ملف launcher.log ببلاغك.",
   "The compiler ran out of memory.": "نفدت الذاكرة المتاحة للمترجم.",
+  "The compiler reported an internal error and stopped.": "أبلغ المترجم البرمجي عن خطأ داخلي وتوقف.",
   "The crash occurred in a graphics driver or frame generation component.": "وقع العطل في برنامج تشغيل الرسومات أو أحد مكونات توليد الإطارات.",
   "The crash occurred in the AMD shader compiler.": "تعطّل مترجم المظللات من AMD.",
   "The game closed unexpectedly. The exit code alone does not explain why.": "أُغلقت اللعبة بشكل غير متوقع. لا يكفي رمز الخروج وحده لتحديد السبب.",
