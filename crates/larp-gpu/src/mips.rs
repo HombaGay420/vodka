@@ -2388,6 +2388,19 @@ fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
 }
 
+fn kept_cap_bytes(mb: u64) -> Option<u64> {
+    mb.checked_mul(1 << 20)
+}
+
+#[test]
+fn mib_cap_rejects_overflow() {
+    assert_eq!(kept_cap_bytes(0), Some(0));
+    assert_eq!(kept_cap_bytes(256), Some(256 << 20));
+    assert_eq!(kept_cap_bytes(u64::MAX >> 20), Some((u64::MAX >> 20) << 20));
+    assert_eq!(kept_cap_bytes(1 << 44), None);
+    assert_eq!(kept_cap_bytes(u64::MAX), None);
+}
+
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -2395,7 +2408,7 @@ fn kept_cap() -> Option<u64> {
         std::env::var("LARP_KEPT_MIPS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .and_then(|mb| mb.checked_shl(20))
+            .and_then(kept_cap_bytes)
     })
 }
 
