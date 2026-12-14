@@ -248,3 +248,20 @@ test('Neural Rendering is opt-in on native GeForce RTX 20–50 with an upscaler 
   assert.equal(titleSwitchOff.neural_rendering, 'off')
   assert.deepEqual(segmentedTitleControls.neural_rendering_scale.map(o => o.value), ['default', '75%', '50%'])
 })
+
+test('TAAU pauses the generator without losing its selection or multiplier', () => {
+  for (const provider of ['default', 'fsr', 'xess', 'dlss']) {
+    const saved = { upscaler: 'off', frame_generator: provider, frame_generation: '2x' }
+    const app = launcher(nvidia, saved)
+    app.config = { launch: {} }
+    app.hardwarePending = false
+    const dim = app.getFieldDimState('frame_generator')
+    assert.equal(dim.disabled, true)
+    assert.match(dim.offHint, /inactive with TAAU/)
+    assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, true)
+    assert.deepEqual(app.values, saved)
+    app.values.upscaler = 'fsr'
+    assert.equal(app.getFieldDimState('frame_generator').disabled, false)
+    assert.equal(app.values.frame_generation, '2x')
+  }
+})
