@@ -43,21 +43,25 @@ try {
     if ($Scope -ne 'Launcher') {
         # Share the host shader build across the CLI and libraries. Include
         # the shader cache key and CLI output integration tests in this run.
-        Invoke-Check $cargo @(
+        $runtime = @(
             'test', '--locked', '--tests', '--no-fail-fast', '-p', 'larp',
             '-p', 'larp-core', '-p', 'larp-loader', '-p', 'larp-pipeline', '-p', 'larp-formats',
             '-p', 'larp-deflate', '-p', 'larp-opus',
-            '-p', 'larp-gpu', '-p', 'larp-shader', '-p', 'larp-hle', '-p', 'larp-game', '-p', 'larp-ultrawide',
-            '--', '--skip', 'shipped_replacements'
+            '-p', 'larp-gpu', '-p', 'larp-shader', '-p', 'larp-hle', '-p', 'larp-game', '-p', 'larp-ultrawide'
         )
+        $tree = Join-Path $repo 'target\shader-replace'
+        $checkLater = -not $env:VODKA_SHADER_REPLACE_DIR -and -not (Test-Path -LiteralPath $tree)
+        if ($checkLater) { $runtime += @('--', '--skip', 'shipped_replacements') }
+        Invoke-Check $cargo $runtime
 
-        # The CLI build normally populates target/shader-replace. Skip only
-        # absent outputs, never a partial tree or an explicit package path.
+        # A first CLI build can create the tree. Never skip a partial tree.
         $compat = @('test', '--locked', '-p', 'larp-gpu', '--test', 'v072_cache_compat')
-        if ($env:VODKA_SHADER_REPLACE_DIR -or (Test-Path -LiteralPath 'target\shader-replace')) {
-            Invoke-Check $cargo ($compat + @('--', '--exact', 'shipped_replacements'))
-        } else {
-            Write-Host 'No target/shader-replace directory. Skipping build tree hashes.'
+        if ($checkLater) {
+            if (Test-Path -LiteralPath $tree) {
+                Invoke-Check $cargo ($compat + @('--', '--exact', 'shipped_replacements'))
+            } else {
+                Write-Host 'No target/shader-replace directory. Skipping build tree hashes.'
+            }
         }
 
         # Packages exclude retired shaders, so check the staged tree strictly.
