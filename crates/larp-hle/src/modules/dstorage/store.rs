@@ -466,6 +466,19 @@ fn append_batch(
     write_buf: &mut Vec<u8>,
     index_buf: &mut Vec<u8>,
 ) -> std::io::Result<()> {
+    append_batch_with_crc(store, files, batch, write_buf, index_buf, |bytes| {
+        zlib_rs::crc32::crc32(0, bytes)
+    })
+}
+
+fn append_batch_with_crc(
+    store: &Store,
+    files: &mut Files,
+    batch: &[Entry],
+    write_buf: &mut Vec<u8>,
+    index_buf: &mut Vec<u8>,
+    mut payload_crc: impl FnMut(&[u8]) -> u32,
+) -> std::io::Result<()> {
     let mut duplicates = 0u64;
     let mut over_cap = 0u64;
     let mut oversized = 0u64;
@@ -511,7 +524,7 @@ fn append_batch(
             offset: next_data_end,
             path_len,
             len,
-            crc: zlib_rs::crc32::crc32(0, bytes),
+            crc: payload_crc(bytes),
         };
         let merge = bytes.len() <= WRITE_MERGE_MAX;
         write_buf.clear();
@@ -1284,7 +1297,15 @@ mod tests {
         let store = Store::new(&dir.0, cap);
         let mut files = load(&store, &dir.0).unwrap();
         let batch = [make_entry(&file, 0x100, &[1; 4096]), small];
-        append_batch(&store, &mut files, &batch, &mut Vec::new(), &mut Vec::new()).unwrap();
+        let mut hashed = Vec::new();
+        append_batch_with_crc(
+            &store, &mut files, &batch, &mut Vec::new(), &mut Vec::new(),
+            |bytes| {
+                hashed.push(bytes.len());
+                zlib_rs::crc32::crc32(0, bytes)
+            },
+        ).unwrap();
+        assert_eq!(hashed, [64], "only checksum the record that fits");
 
         assert_eq!(files.data_end, cap);
         assert_eq!(store.over_cap.load(Relaxed), 1);
