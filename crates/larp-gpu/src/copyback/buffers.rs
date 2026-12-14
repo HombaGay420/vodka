@@ -439,38 +439,17 @@ pub(crate) fn forget(resource: usize) {
     release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
 }
 
-/// Test the smaller set. Most render targets are never mapped by the CPU.
-fn intersects<K, W>(buffers: &HashMap<usize, K>, writes: &crate::host::FastMap<usize, W>) -> bool {
-    if buffers.len() < writes.len() {
-        buffers.keys().any(|id| writes.contains_key(id))
-    } else {
-        writes.keys().any(|id| buffers.contains_key(id))
-    }
-}
-
-/// Probe the same two sources as `written` without taking any pending copy.
-/// A split could expose an early group's signals to the title before the
-/// last group copies the exposure targets into their CPU buffers (#912).
-pub(crate) fn will_copy<'a>(mut runs: impl Iterator<Item = &'a HostList>) -> bool {
+/// Non-consuming check of the work in [`written`] for send-as-prepared
+/// (adapted from CUWF, vodka #1048). Registration publishes the buffer and
+/// any first copy together under KEPT. A later registration is still picked
+/// up by [`written`], which alone drains the pending copies.
+pub(crate) fn will_copy(writes: &[usize]) -> bool {
     let kepts = kept();
-    needs_copy(!kepts.by_resource.is_empty(), !kepts.first.is_empty(), || {
-        runs.any(|run| run.with_texture_writes(|writes| intersects(&kepts.by_resource, writes)))
-    })
+    copies_written(writes, &kepts.by_resource, !kepts.first.is_empty())
 }
 
-fn needs_copy(mapped: bool, first: bool, written: impl FnOnce() -> bool) -> bool {
-    // Match written's empty-map guard even if a stale first copy remains.
-    mapped && (first || written())
-}
-
-#[test]
-fn split_probe_skips_lists_when_no_mapping_or_first_copy_decides_it() {
-    for first in [false, true] {
-        assert!(!needs_copy(false, first, || panic!("no mapped resource")));
-    }
-    assert!(needs_copy(true, true, || panic!("already pending")));
-    assert!(!needs_copy(true, false, || false));
-    assert!(needs_copy(true, false, || true));
+fn copies_written<T>(writes: &[usize], buffered: &HashMap<usize, T>, owed: bool) -> bool {
+    owed || (!buffered.is_empty() && writes.iter().any(|resource| buffered.contains_key(resource)))
 }
 
 #[test]
@@ -482,50 +461,34 @@ fn probing_an_exposure_target_preserves_pending_and_recorded_copies() {
         let texture = crate::resource::host_copy(target).unwrap();
         let address = texture_buffer(target as usize, Case::ReadMap).unwrap();
         for _ in 0..2 {
-            assert!(will_copy(std::iter::empty()));
+            assert!(will_copy(&[]));
         }
         let first = written(&[]);
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].0.data, address);
         assert!(Arc::ptr_eq(&first[0].1, &texture));
-        assert!(!will_copy(std::iter::empty()));
+        assert!(!will_copy(&[]));
 
         let other = host.new_list().unwrap();
         other.close();
         let writer = host.new_list().unwrap();
         writer.uses(target, &texture, D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32);
         writer.close();
-        assert!(!will_copy([&other].into_iter()));
-        assert!(will_copy([&other, &writer].into_iter()));
+        assert!(!will_copy(&[]));
+        let keys = writer.with_texture_writes(|writes| writes.keys().copied().collect::<Vec<_>>());
+        assert!(will_copy(&keys));
         let copies = written(&[&other, &writer, &writer]);
         assert_eq!(copies.len(), 1);
         assert!(Arc::ptr_eq(&first[0].0, &copies[0].0));
         assert!(Arc::ptr_eq(&texture, &copies[0].1));
         not_recorded(&copies);
-        assert!(will_copy([&other].into_iter()));
+        assert!(will_copy(&[]));
         assert_eq!(written(&[&writer]).len(), 1);
-        assert!(!will_copy([&other].into_iter()));
+        assert!(!will_copy(&[]));
         not_recorded(&copies);
     });
     // The target went away before the retry.
-    assert!(!will_copy(std::iter::empty()));
-}
-
-#[test]
-fn readback_matches_resource_identity_on_either_side_of_the_size_cutoff() {
-    let mut buffers = HashMap::from([(8, ()), (17, ())]);
-    let mut writes = crate::host::FastMap::default();
-    assert!(!intersects(&buffers, &writes));
-    for id in [1, 7, 18, 19] {
-        writes.insert(id, ());
-        assert!(!intersects(&buffers, &writes));
-    }
-    writes.insert(8, ());
-    assert!(intersects(&buffers, &writes));
-    buffers.extend((100..110).map(|id| (id, ())));
-    assert!(intersects(&buffers, &writes));
-    buffers.remove(&8);
-    assert!(!intersects(&buffers, &writes));
+    assert!(!will_copy(&[]));
 }
 
 /// The buffers to copy behind a submission of `runs`: of each texture the
@@ -858,4 +821,21 @@ pub(super) fn report(frames: f64) {
         ever[READ_LATE + 1],
         ever[READ_LATE + 4],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readback_includes_owed_copies_and_only_buffered_writes() {
+        let buffered = HashMap::from([(7, ())]);
+        // A first copy or a retry is due even with no writes in this call.
+        assert!(copies_written(&[], &buffered, true));
+        assert!(copies_written(&[2, 3], &buffered, true));
+        assert!(copies_written(&[2, 7], &buffered, false));
+        assert!(!copies_written(&[2, 3], &buffered, false));
+        assert!(!copies_written(&[], &buffered, false));
+        assert!(!copies_written(&[7], &HashMap::<usize, ()>::new(), false));
+    }
 }
