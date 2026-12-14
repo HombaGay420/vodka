@@ -87,7 +87,16 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> usize {
         ));
     }
     let count = cards.len();
-    if let [(_, _, vendor, vram)] = cards.as_slice() {
+    // A single card is unambiguous. With an active integrated GPU beside one
+    // NVIDIA card, Proton/DXVK and the game pick the NVIDIA card, so report
+    // it. This also lets probe() query nvidia-smi for the product name.
+    let mut nvidia_cards = cards.iter().filter(|(_, _, v, _)| *v == Some(0x10de));
+    let chosen = match (cards.as_slice(), nvidia_cards.next(), nvidia_cards.next()) {
+        ([only], _, _) => Some(only),
+        (_, Some(nv), None) => Some(nv),
+        _ => None,
+    };
+    if let Some((_, _, vendor, vram)) = chosen {
         hardware.vendor_id = *vendor;
         hardware.vram_bytes = *vram;
     }
@@ -217,4 +226,66 @@ fn vram_is_correlated_by_pci_address() {
     );
     assert_eq!(h.vram_bytes, Some(4096 * 1024 * 1024));
     assert!(h.gpu.unwrap().contains("Card"));
+}
+
+#[test]
+fn nvidia_card_beside_integrated_gpu_is_reported() {
+    let t = tempfile::tempdir().unwrap();
+    for (name, pci, slot) in [
+        ("card1", "1002:164E", "0000:7a:00.0"),
+        ("card2", "10DE:2C02", "0000:01:00.0"),
+    ] {
+        let d = t.path().join("sys/class/drm").join(name).join("device");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(
+            d.join("uevent"),
+            format!("DRIVER=x\nPCI_ID={pci}\nPCI_SLOT_NAME={slot}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        t.path()
+            .join("sys/class/drm/card1/device/mem_info_vram_total"),
+        "536870912\n",
+    )
+    .unwrap();
+    let mut h = Hardware {
+        gpu: None,
+        vendor_id: None,
+        vram_bytes: None,
+        logical_cores: 1,
+        os: String::new(),
+        driver: None,
+    };
+    // Without nvidia-smi output the NVIDIA card is still chosen by vendor.
+    assert_eq!(describe(&mut h, t.path(), ""), 2);
+    assert_eq!(h.vendor_id, Some(0x10de));
+    assert_eq!(h.vram_bytes, None);
+    // With nvidia-smi output, name and VRAM come from the NVIDIA card.
+    assert_eq!(
+        describe(
+            &mut h,
+            t.path(),
+            "00000000:01:00.0, NVIDIA GeForce RTX 5080, 16303"
+        ),
+        2
+    );
+    assert_eq!(h.vendor_id, Some(0x10de));
+    assert_eq!(h.vram_bytes, Some(16303 * 1024 * 1024));
+    assert!(h.gpu.unwrap().contains("NVIDIA GeForce RTX 5080"));
+
+    // Two NVIDIA cards stay ambiguous, as before.
+    let d = t.path().join("sys/class/drm/card3/device");
+    fs::create_dir_all(&d).unwrap();
+    fs::write(d.join("uevent"), "PCI_ID=10DE:2684\n").unwrap();
+    let mut h = Hardware {
+        gpu: None,
+        vendor_id: None,
+        vram_bytes: None,
+        logical_cores: 1,
+        os: String::new(),
+        driver: None,
+    };
+    assert_eq!(describe(&mut h, t.path(), ""), 3);
+    assert_eq!(h.vendor_id, None);
 }
