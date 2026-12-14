@@ -214,7 +214,13 @@ fn file_id(file: &File) -> Result<[u64; 3], &'static str> {
     let id_info = std::io::Error::last_os_error().raw_os_error();
     // FAT32 and exFAT volumes, common on external game drives, do not
     // implement FileIdInfo. Fall back to the volume serial and the 64-bit
-    // file index, which identify a file there for as long as it is open.
+    // file index, which identify a file there for as long as it is open,
+    // but only when the volume reports the class as unsupported: any other
+    // failure keeps refusing, as before.
+    if !file_id_unsupported(id_info) {
+        tracing::warn!(id_info, "DLSS neural rendering: cannot identify a checked file");
+        return Err(UNVERIFIED);
+    }
     #[repr(C)]
     struct ByHandle {
         attributes: u32,
@@ -247,6 +253,17 @@ fn file_id(file: &File) -> Result<[u64; 3], &'static str> {
         "DLSS neural rendering: cannot identify a checked file"
     );
     Err(UNVERIFIED)
+}
+
+/// Whether `GetFileInformationByHandleEx(FileIdInfo)` failed because the
+/// file system does not implement that class (FAT32 and exFAT report
+/// `ERROR_INVALID_PARAMETER`; some filter drivers `ERROR_INVALID_FUNCTION`
+/// or `ERROR_NOT_SUPPORTED`), rather than for an access or handle problem.
+fn file_id_unsupported(code: Option<i32>) -> bool {
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    matches!(code, Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER))
 }
 
 fn same_location(path: &Path, resolved: &Path) -> bool {
@@ -652,6 +669,18 @@ impl<Owner> Drop for Feature<Owner> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_index_fallback_only_for_unsupported_file_id_info() {
+        // FAT32 / exFAT and filter drivers that lack FileIdInfo.
+        for code in [1, 50, 87] {
+            assert!(file_id_unsupported(Some(code)), "{code}");
+        }
+        // Access denied, invalid handle, sharing violation, no code: keep refusing.
+        for code in [Some(5), Some(6), Some(32), Some(0), None] {
+            assert!(!file_id_unsupported(code), "{code:?}");
+        }
+    }
 
     #[test]
     fn retired_handles_release_through_their_creator_before_shutdown() {
