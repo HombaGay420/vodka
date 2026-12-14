@@ -857,6 +857,35 @@ mod tests {
     }
 
     #[test]
+    fn retry_finds_a_broken_connection_below_wrapping_errors() {
+        // reqwest reports a reset as its own error with the io::Error further down the
+        // source chain (reqwest -> hyper -> io), so only walking the chain finds it.
+        #[derive(Debug)]
+        struct Wrapped(Box<dyn std::error::Error + 'static>);
+        impl std::fmt::Display for Wrapped {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("error sending request")
+            }
+        }
+        impl std::error::Error for Wrapped {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(self.0.as_ref())
+            }
+        }
+        use std::io::{Error, ErrorKind};
+        let nested = |kind| Wrapped(Box::new(Wrapped(Box::new(Error::from(kind)))));
+        for (kind, expected) in [(ErrorKind::ConnectionReset, 2), (ErrorKind::TimedOut, 1)] {
+            let mut calls = 0;
+            let result = retry_interrupted_get(|| {
+                calls += 1;
+                Err::<(), _>(nested(kind))
+            });
+            assert!(result.is_err());
+            assert_eq!(calls, expected, "{kind:?}");
+        }
+    }
+
+    #[test]
     fn cleanup_leaves_unrelated_backups_and_runners_untouched() {
         let folder = tempfile::tempdir().unwrap();
         let old = folder.path().join("vodka-launcher.exe.old");
