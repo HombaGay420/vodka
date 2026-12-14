@@ -618,6 +618,10 @@ pub(super) mod tests {
         // Every entry gets one second chance before two cold victims leave.
         cache.insert(key(4), Arc::new(vec![4; 16]), 32);
         assert_eq!(cache.order, [key(2), key(3), key(4)]);
+        // FIFO would evict the same pair, but leave both survivors marked.
+        for i in [2, 3] {
+            assert!(!cache.data[&key(i)].1, "key {i} missed its second chance");
+        }
         assert_eq!((cache.used, cache.data.len()), (32, 3));
         assert!(cache.get(&key(0)).is_none());
         assert!(cache.get(&key(1)).is_none());
