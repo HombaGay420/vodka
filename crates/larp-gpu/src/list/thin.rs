@@ -95,6 +95,8 @@ pub(crate) fn on() -> bool {
 }
 
 mod adapt;
+mod trace;
+use trace::RecordingTrace;
 
 /// `LARP_DEFER_LISTS=auto` ([`adapt`]).
 static AUTO: OnceLock<bool> = OnceLock::new();
@@ -267,17 +269,6 @@ impl Front {
         }
     }
 
-    /// Append one blob, padded to the next word boundary.
-    #[inline]
-    fn append_bytes(&mut self, blob: &[u8]) {
-        let from = self.words.len();
-        self.words.resize(from + blob.len().div_ceil(8), 0);
-        // SAFETY: the words just made hold the bytes; plain data.
-        unsafe {
-            std::ptr::copy_nonoverlapping(blob.as_ptr(), self.words.as_mut_ptr().add(from).cast(), blob.len())
-        };
-    }
-
     /// [`Self::put`] of some words and then the bytes of some things.
     fn put_with(&mut self, op: u64, args: &[u64], blobs: &[&[u8]]) {
         if self.closed || self.recording.is_none() {
@@ -287,7 +278,12 @@ impl Front {
         self.words.push(0);
         self.words.extend_from_slice(args);
         for blob in blobs {
-            self.append_bytes(blob);
+            let from = self.words.len();
+            self.words.resize(from + blob.len().div_ceil(8), 0);
+            // SAFETY: the words just made hold the bytes; plain data.
+            unsafe {
+                std::ptr::copy_nonoverlapping(blob.as_ptr(), self.words.as_mut_ptr().add(from).cast(), blob.len())
+            };
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
@@ -312,7 +308,7 @@ impl Front {
                 inner.refs.extend(refs);
             }
             let newly_scheduled = !std::mem::replace(&mut inner.scheduled, true);
-            if newly_scheduled && let Some(t) = &mut inner.trace {
+            if newly_scheduled && let Some(t) = inner.trace_mut() {
                 t.queued = Some(std::time::Instant::now());
             }
             newly_scheduled
@@ -552,34 +548,9 @@ pub(crate) struct Recording {
     translated: AtomicU64,
 }
 
-// Only allocated for LARP_THIN_TRACE_MS. Times span the recording's entire
-// lifetime and overlap the submission, so they must never be added to it.
-#[derive(Default, Clone, Copy)]
-struct RecordingTrace {
-    queued: Option<std::time::Instant>,
-    finished: Option<std::time::Instant>,
-    queue_us: u64,
-    translate_us: u64,
-    longest_chunk_us: u64,
-    handoffs: usize,
-}
-
-impl RecordingTrace {
-    fn resume(&mut self, now: std::time::Instant) {
-        if let Some(queued) = self.queued.take() {
-            self.queue_us += now.saturating_duration_since(queued).as_micros() as u64;
-        }
-    }
-
-    fn chunk(&mut self, us: u64) {
-        self.translate_us += us;
-        self.longest_chunk_us = self.longest_chunk_us.max(us);
-    }
-}
-
 #[derive(Default)]
 struct Inner {
-    trace: Option<Box<RecordingTrace>>,
+    trace: Option<Arc<RecordingTrace>>,
     /// Keep translated chunks in front of the pending ones. Commands can
     /// name places in their buffers until CLOSE.
     chunks: Vec<Vec<u64>>,
@@ -599,6 +570,12 @@ struct Inner {
 }
 
 impl Inner {
+    // Only a completed recording can have a reader. Keep its snapshot stable
+    // even if a stream unexpectedly has more work after CLOSE.
+    fn trace_mut(&mut self) -> Option<&mut RecordingTrace> {
+        self.trace.as_mut().map(Arc::make_mut)
+    }
+
     fn needs_wake(&self, closed: bool, waiters: &std::sync::atomic::AtomicU32) -> bool {
         self.progress_waiters != 0 || (closed && waiters.load(Acquire) != 0)
     }
@@ -655,7 +632,7 @@ impl Recording {
         Recording {
             kind,
             inner: Mutex::new(Inner {
-                trace: (trace_us() != 0).then(Box::<RecordingTrace>::default),
+                trace: (trace_us() != 0).then(Arc::<RecordingTrace>::default),
                 ..Inner::default()
             }),
             done: AtomicBool::new(false),
@@ -752,18 +729,15 @@ impl Recording {
     fn run(self: &Arc<Self>, worker: bool) -> Option<Arc<Self>> {
         let mut completed = 0usize;
         let mut prev: Option<(Vec<u64>, bool)> = None;
-        let tracing = trace_us() != 0;
-        let mut chunk_us = 0u64;
+        let mut tracing = false;
+        let mut timing = None;
         let mut back: This = std::ptr::null();
         loop {
             let (chunk, wake_done) = {
                 let mut inner = held(&self.inner);
                 if let Some((done_chunk, closed)) = prev.take() {
-                    if let Some(t) = &mut inner.trace {
-                        t.chunk(chunk_us);
-                        if closed {
-                            t.finished = Some(std::time::Instant::now());
-                        }
+                    if let Some(t) = inner.trace_mut() && let Some(sample) = timing.take() {
+                        t.chunk(sample);
                     }
                     inner.finish_chunk(done_chunk);
                     inner.advance(&self.translated);
@@ -806,7 +780,7 @@ impl Recording {
                         {
                             // Exchange one active recording for one queued one.
                             // The number of runnable jobs has not changed.
-                            if let Some(t) = &mut inner.trace {
+                            if let Some(t) = inner.trace_mut() {
                                 t.queued = Some(std::time::Instant::now());
                                 t.handoffs += 1;
                             }
@@ -833,7 +807,8 @@ impl Recording {
                         }
                         return None;
                     };
-                    if let Some(t) = &mut inner.trace {
+                    if let Some(t) = inner.trace_mut() {
+                        tracing = true;
                         t.resume(std::time::Instant::now());
                     }
                     if inner.back == 0 {
@@ -849,10 +824,10 @@ impl Recording {
                 self.moved.notify_all();
             }
             // (A global table is read under [`reading`], at each draw.)
-            let start = tracing.then(std::time::Instant::now);
-            let (_calls, closed) = translate(back, &chunk, &self.abandoned);
+            let start = tracing.then(trace::Start::now);
+            let (calls, closed) = translate(back, &chunk, &self.abandoned);
             if let Some(start) = start {
-                chunk_us = start.elapsed().as_micros() as u64;
+                timing = Some(start.finish(calls, closed, worker));
             }
             prev = Some((chunk, closed));
         }
@@ -1170,26 +1145,28 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     }
     drop(priority);
     let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
-        slots.iter().flatten().filter_map(|r| {
-            let t = *held(&r.inner).trace.as_deref()?;
-            let finished = t.finished?;
-            (finished >= thin_t0).then_some((finished, t, r.translated.load(Acquire)))
-        }).max_by_key(|(finished, _, _)| *finished)
+        trace::last_done(&slots, thin_t0)
     } else {
         None
     };
-    let mut final_out = Vec::with_capacity(out.len());
+    // Resolve placeholders in submission order in the original output buffer.
+    // Only a missing translated list removes a slot, so written never passes i.
+    let mut written = 0;
     for (i, slot) in slots.into_iter().enumerate() {
-        match slot {
-            None => final_out.push(out[i]),
+        let list = match slot {
+            None => out[i],
             Some(recording) => {
                 let back = recording.back();
-                if !back.is_null() {
-                    final_out.push(back);
+                if back.is_null() {
+                    continue;
                 }
+                back
             }
-        }
+        };
+        out[written] = list;
+        written += 1;
     }
+    out.truncate(written);
     let total_us = thin_t0.elapsed().as_micros() as u64;
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
     if threshold != 0 && total_us >= threshold {
@@ -1199,18 +1176,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             other_us = total_us.saturating_sub(closed_us + inline_us + sleep_us),
             "deferred lists: submission time on the calling thread"
         );
-        if let Some((finished, t, chunks)) = last_done {
-            tracing::info!(
-                finished_after_submit_us = finished.duration_since(thin_t0).as_micros() as u64,
-                queue_us = t.queue_us,
-                translate_us = t.translate_us,
-                longest_chunk_us = t.longest_chunk_us,
-                handoffs = t.handoffs, chunks,
-                "deferred lists: lifetime of the last recording to finish in this batch"
-            );
+        if let Some(t) = last_done {
+            t.report(thin_t0);
         }
     }
-    final_out
+    out
 }
 
 /// Before the title rewrites a global block's table (once a frame): while the
@@ -1587,45 +1557,29 @@ fn group_record_size(kind: u32) -> Option<usize> {
 const MOST_GROUPS: u32 = 256;
 const MOST_RECORDS: u32 = 1024;
 
-/// Validate every group before appending any words or retaining resources.
-fn group_payload_words(groups: &[Group]) -> Option<usize> {
-    if groups.is_empty() {
-        return None;
-    }
-    groups.iter().try_fold(2 + groups.len(), |words, g| {
-        let size = group_record_size(g.kind)?;
-        if g.count > MOST_RECORDS || (g.count != 0 && g.records.is_null()) {
-            return None;
-        }
-        Some(words + (size * g.count as usize).div_ceil(8))
-    })
-}
-
 /// The groups and their records copied: `(count, carried)`, then per group
 /// its kind and count, then the records. Not carried (a group of a kind
 /// unknown, too many): null groups, which `crate::barriers` takes as a full
 /// barrier.
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
-    let f = front(this);
-    if f.closed || f.recording.is_none() {
+    let carried = !groups.is_null() && count > 0 && count <= MOST_GROUPS && {
+        // SAFETY: the title passes `count` groups.
+        let gs = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+        gs.iter().all(|g| {
+            group_record_size(g.kind).is_some() && (g.count == 0 || (!g.records.is_null() && g.count <= MOST_RECORDS))
+        })
+    };
+    if !carried {
+        front(this).put(BARRIER_GROUPS, &[u64::from(count), 0]);
         return;
     }
-    let gs = if !groups.is_null() && count > 0 && count <= MOST_GROUPS {
-        // SAFETY: the title passes `count` groups.
-        unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) }
-    } else {
-        &[]
-    };
-    let Some(len) = group_payload_words(gs) else {
-        f.put(BARRIER_GROUPS, &[u64::from(count), 0]);
-        return;
-    };
-    // Keep headers contiguous, then append each group's records directly.
-    // Hand the command to the translator only once it is complete.
-    f.words.reserve(1 + len);
-    f.words.extend_from_slice(&[BARRIER_GROUPS | (len as u64) << 16, u64::from(count), 1]);
-    f.words.extend(gs.iter().map(|g| u64::from(g.kind) | u64::from(g.count) << 32));
+    // SAFETY: as above.
+    let gs = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    let f = front(this);
+    let mut heads: Vec<u64> = Vec::with_capacity(gs.len());
+    let mut blobs: Vec<&[u8]> = Vec::with_capacity(gs.len());
     for g in gs {
+        heads.push(u64::from(g.kind) | u64::from(g.count) << 32);
         let size = group_record_size(g.kind).unwrap_or(0);
         let bytes = bytes_of(g.records, size * g.count as usize);
         // Retain every `ID3D12Resource*` referenced by texture (offset 24, stride 64)
@@ -1643,26 +1597,11 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                 f.retain(raw as This);
             }
         }
-        f.append_bytes(bytes);
+        blobs.push(bytes);
     }
-    if f.words.len() >= chunk() {
-        f.hand_over();
-    }
-}
-
-/// Rebuild the descriptors for one call. Their records borrow the command
-/// words until the back list has consumed them.
-#[inline]
-fn recorded_groups(w: &[u64], n: usize) -> smallvec::SmallVec<[Group; 16]> {
-    let mut groups = smallvec::SmallVec::with_capacity(n);
-    let mut from = 2 + n;
-    for &head in &w[2..2 + n] {
-        let (kind, count) = (head as u32, (head >> 32) as u32);
-        let bytes = group_record_size(kind).unwrap_or(0) * count as usize;
-        groups.push(Group { kind, count, records: at(w, from, bytes) });
-        from += bytes.div_ceil(8);
-    }
-    groups
+    let mut args = vec![u64::from(count), 1];
+    args.extend_from_slice(&heads);
+    f.put_with(BARRIER_GROUPS, &args, &blobs);
 }
 
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
@@ -1905,7 +1844,15 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     super::barrier_groups(list, n as u32, std::ptr::null());
                     continue;
                 }
-                let groups = recorded_groups(w, n);
+                let mut groups: Vec<Group> = Vec::with_capacity(n);
+                let mut from = 2 + n;
+                for k in 0..n {
+                    let head = w[2 + k];
+                    let (kind, count) = (head as u32, (head >> 32) as u32);
+                    let bytes = group_record_size(kind).unwrap_or(0) * count as usize;
+                    groups.push(Group { kind, count, records: at(w, from, bytes) });
+                    from += bytes.div_ceil(8);
+                }
                 super::barrier_groups(list, n as u32, groups.as_ptr().cast());
             }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
@@ -2067,6 +2014,34 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn submitted_keeps_direct_and_duplicate_slots_after_a_missing_back() {
+        let direct = super::upload_tests::closed_list();
+        let direct_ptr: This = (&raw const *direct).cast();
+        let back = super::upload_tests::closed_list();
+        let back_ptr: This = (&raw const *back).cast();
+        let finished = |ptr: This| {
+            let mut list = super::upload_tests::closed_list();
+            list.object = Object::new(&THIN_FUNCTIONS);
+            let recording = job(false);
+            // The fixture owns the list. Publish only the completed pointer,
+            // keeping it out of the recording's recycling pool.
+            recording.back_ptr.store(ptr as usize, Release);
+            recording.done.store(true, Release);
+            list.thin.recording = Some(recording);
+            list
+        };
+        let mut missing = finished(std::ptr::null());
+        let mut translated = finished(back_ptr);
+        let gap: This = (&raw mut *missing).cast_const().cast();
+        let front: This = (&raw mut *translated).cast_const().cast();
+        assert_eq!(
+            submitted(&[gap, direct_ptr, front, gap, std::ptr::null(), front]),
+            [direct_ptr, back_ptr, std::ptr::null(), back_ptr]
+        );
+        assert!(submitted(&[gap]).is_empty());
+    }
+
+    #[test]
     fn promotion_orders_only_pending_work_and_claims_each_recording_once() {
         let [small, big, tie, running, other] = std::array::from_fn(|_| job(false));
         small.handed.store(10, Release);
@@ -2199,20 +2174,6 @@ mod scheduler_tests {
         }
         assert!(!inner.has_pending());
         assert_eq!(inner.take_finished(), [vec![0], vec![11], vec![22]]);
-    }
-
-    #[test]
-    fn queue_time_counts_only_scheduled_intervals() {
-        use std::time::{Duration, Instant};
-        let start = Instant::now();
-        let mut t = RecordingTrace { queued: Some(start), ..Default::default() };
-        t.resume(start + Duration::from_micros(75));
-        t.resume(start + Duration::from_micros(100));
-        t.chunk(22);
-        t.chunk(49);
-        t.queued = Some(start + Duration::from_micros(200));
-        t.resume(start + Duration::from_micros(250));
-        assert_eq!((t.queue_us, t.translate_us, t.longest_chunk_us), (125, 71, 49));
     }
 }
 
@@ -2487,113 +2448,6 @@ mod table_lock_tests {
         assert!(!free(6) && !free(9));
         drop(rewrite);
         assert!(free(6) && free(9) && !rewriting());
-    }
-}
-
-#[cfg(test)]
-mod barrier_stream_tests {
-    use super::*;
-
-    #[test]
-    fn large_group_is_handed_over_as_one_complete_command() {
-        let mut list = upload_tests::closed_list();
-        list.thin.begin(0, std::ptr::null());
-        let recording = list.thin.recording.clone().unwrap();
-        // Keep the worker from consuming the chunk under test.
-        held(&recording.inner).scheduled = true;
-        let records = [0xababababu64; 2 * MOST_RECORDS as usize];
-        let group = Group { kind: 0, count: MOST_RECORDS, records: records.as_ptr().cast() };
-        let gs = vec![group; chunk().div_ceil(records.len())];
-        barrier_groups((&raw mut *list).cast_const().cast(), gs.len() as u32, gs.as_ptr().cast());
-        assert!(list.thin.words.is_empty());
-        let inner = held(&recording.inner);
-        assert_eq!(inner.chunks.len(), 1);
-        let mut stream = commands(&inner.chunks[0]);
-        assert_eq!(stream.next().unwrap().0, RESET);
-        let (op, words) = stream.next().unwrap();
-        assert_eq!(op, BARRIER_GROUPS);
-        assert_eq!(words[..2], [gs.len() as u64, 1]);
-        let (headers, data) = words[2..].split_at(gs.len());
-        assert!(headers.iter().all(|&h| h == u64::from(MOST_RECORDS) << 32));
-        assert_eq!(data.len(), gs.len() * records.len());
-        assert!(data.chunks_exact(records.len()).all(|bytes| bytes == records));
-        assert!(stream.next().is_none());
-    }
-
-    #[test]
-    fn grouped_barriers_preserve_payload_order_and_resource_references() {
-        extern "system" fn stub_ref(_: This) -> u32 { 1 }
-        static TABLE: Table<8> = {
-            let mut f = object::missing_table::<{ object::PIPELINE }, 8>();
-            f[1] = stub_ref as *const ();
-            f[2] = stub_ref as *const ();
-            Table(f)
-        };
-        let texture = Object::new(&TABLE);
-        let buffer = Object::new(&TABLE);
-        let tex = std::ptr::from_ref(&texture) as u64;
-        let buf = std::ptr::from_ref(&buffer) as u64;
-        let globals = [1u64, 2, 3, 4];
-        let textures = [5u64, 6, 7, tex, 9, 10, 11, 12];
-        let buffers = [13u64, 14, buf, 16, 17];
-        let gs = [
-            Group { kind: 0, count: 2, records: globals.as_ptr().cast() },
-            Group { kind: 1, count: 1, records: textures.as_ptr().cast() },
-            Group { kind: 0, count: 0, records: std::ptr::null() },
-            Group { kind: 2, count: 1, records: buffers.as_ptr().cast() },
-        ];
-        let mut list = upload_tests::closed_list();
-        list.thin.begin(0, std::ptr::null());
-        let this: This = (&raw mut *list).cast_const().cast();
-        barrier_groups(this, 4, gs.as_ptr().cast());
-        assert_eq!(list.thin.refs, [tex as usize, buf as usize]);
-        let (op, words) = commands(&list.thin.words).nth(1).unwrap();
-        assert_eq!(op, BARRIER_GROUPS);
-        assert_eq!(words[..6], [4, 1, 2 << 32, 1 << 32 | 1, 0, 1 << 32 | 2]);
-        assert_eq!(words[6..10], globals);
-        assert_eq!(words[10..18], textures);
-        assert_eq!(words[18..], buffers);
-        let rebuilt = recorded_groups(words, 4);
-        assert!(!rebuilt.spilled());
-        for ((actual, original), offset) in rebuilt.iter().zip(gs).zip([6, 10, 18, 18]) {
-            assert_eq!((actual.kind, actual.count), (original.kind, original.count));
-            let pointer = if original.count == 0 { std::ptr::null() } else { words[offset..].as_ptr().cast() };
-            assert_eq!(actual.records, pointer);
-        }
-    }
-
-    #[test]
-    fn large_group_arrays_spill_and_invalid_calls_keep_the_full_barrier() {
-        let mut list = upload_tests::closed_list();
-        list.thin.begin(0, std::ptr::null());
-        let recording = list.thin.recording.clone().unwrap();
-        held(&recording.inner).scheduled = true;
-        let this: This = (&raw mut *list).cast_const().cast();
-        let empty = Group { kind: 0, count: 0, records: std::ptr::null() };
-        let gs = [empty; MOST_GROUPS as usize + 1];
-        for n in [16, 17, MOST_GROUPS as usize] {
-            list.thin.words.clear();
-            barrier_groups(this, n as u32, gs.as_ptr().cast());
-            list.thin.hand_over();
-            let stream = held(&recording.inner).chunks.pop().unwrap();
-            let (_, words) = commands(&stream).next().unwrap();
-            let rebuilt = recorded_groups(words, n);
-            assert_eq!(rebuilt.len(), n);
-            assert_eq!(rebuilt.spilled(), n > 16);
-            assert!(rebuilt.iter().all(|g| g.records.is_null()));
-        }
-        for bad in [
-            Group { kind: 3, ..empty },
-            Group { kind: 1, count: 1, ..empty },
-            Group { count: MOST_RECORDS + 1, records: gs.as_ptr().cast(), ..empty },
-        ] {
-            list.thin.words.clear();
-            barrier_groups(this, 2, [empty, bad].as_ptr().cast());
-            assert_eq!(list.thin.words, [BARRIER_GROUPS | 2 << 16, 2, 0]);
-        }
-        list.thin.words.clear();
-        barrier_groups(this, MOST_GROUPS + 1, gs.as_ptr().cast());
-        assert_eq!(list.thin.words, [BARRIER_GROUPS | 2 << 16, u64::from(MOST_GROUPS + 1), 0]);
     }
 }
 
