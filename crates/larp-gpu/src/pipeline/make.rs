@@ -2840,11 +2840,15 @@ fn worker_plan(
 }
 
 fn automatic_workers(amd: bool, device: u32, cores: Option<usize>) -> WorkerPolicy {
-    // Keep the conservative compiler limit on unknown and older AMD GPUs.
-    if amd && !is_rdna3_device(device) {
-        return WorkerPolicy::Amd;
+    // Only known RDNA 3 GPUs leave the eight-job AMD compiler limit, and only
+    // with a known CPU topology. Unknown and older AMD GPUs keep that limit;
+    // every other GPU keeps the default sizing, including its larger count
+    // while the title menu is held.
+    match (amd, cores) {
+        (false, _) => WorkerPolicy::Default,
+        (true, Some(cores)) if is_rdna3_device(device) => WorkerPolicy::Balanced(cores),
+        (true, _) => WorkerPolicy::Amd,
     }
-    cores.map_or(if amd { WorkerPolicy::Amd } else { WorkerPolicy::Default }, WorkerPolicy::Balanced)
 }
 
 /// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
@@ -3874,7 +3878,11 @@ mod tests {
         assert_eq!(limits(true, 0x747E, Some(12)), (18, 18));
         assert_eq!(limits(true, 0x747E, None), (8, 8));
         assert_eq!(limits(true, 0, Some(12)), (8, 8));
-        assert_eq!(limits(false, 0, Some(12)), (18, 18));
+        // Other GPUs keep the default sizing whatever the topology or device ID.
+        for (device, cores) in [(0, Some(12)), (0, None), (0x747E, Some(12))] {
+            assert!(matches!(automatic_workers(false, device, cores), WorkerPolicy::Default));
+        }
+        assert_eq!(limits(false, 0, Some(12)), worker_limits(24, Some(63), None, WorkerPolicy::Default));
         assert_eq!(limits(false, 0, None), (16, 16));
     }
 
