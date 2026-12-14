@@ -1390,6 +1390,7 @@ export default {
   "The NVIDIA driver profile setting for shader heaps is not enabled for vodka.exe.": "Параметр кучи шейдеров в профиле NVIDIA не активен для vodka.exe.",
   "The NVIDIA driver profile setting for shader heaps is enabled for vodka.exe.": "Параметр кучи шейдеров в профиле NVIDIA активен для vodka.exe.",
   "The files the game checks at start are there.": "Файлы, которые игра проверяет при запуске, на месте.",
+  "An access violation in the NVIDIA driver (nvwgf2umx.dll, 0xC0000005) preceded the game breakpoint (0x80000003). Include launcher.log in your report.": "Перед точкой останова игры (0x80000003) произошло нарушение прав доступа в драйвере NVIDIA (nvwgf2umx.dll, 0xC0000005). Приложите launcher.log к отчёту.",
   "The game could not read packs.rpf. Verify your game files and try again.": "Игра не смогла прочитать файл packs.rpf. Проверьте целостность файлов игры и повторите попытку.",
   "The game read only zeros from a compressed archive entry twice. Verify your game files and check the storage drive.": "Игра дважды прочитала сжатую запись в архиве и оба раза получила только нули. Проверьте целостность файлов игры и состояние накопителя.",
   "The picture's gamma, 2.4 at the title's default of 15 (gamma x 0.0533 + 1.6).": "Гамма изображения. При значении 15 по умолчанию она равна 2,4 (параметр × 0,0533 + 1,6).",

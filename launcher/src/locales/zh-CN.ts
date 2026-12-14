@@ -1343,6 +1343,7 @@ export default {
   "The NVIDIA driver profile setting for shader heaps is not enabled for vodka.exe.": "NVIDIA 配置文件中的着色器堆设置未为 vodka.exe 启用。",
   "The NVIDIA driver profile setting for shader heaps is enabled for vodka.exe.": "NVIDIA 配置文件中的着色器堆设置已为 vodka.exe 启用。",
   "The files the game checks at start are there.": "游戏启动时所需检查的文件均已找到。",
+  "An access violation in the NVIDIA driver (nvwgf2umx.dll, 0xC0000005) preceded the game breakpoint (0x80000003). Include launcher.log in your report.": "游戏触发断点 (0x80000003) 前，NVIDIA 驱动程序发生访问冲突 (nvwgf2umx.dll, 0xC0000005)。请在报告中附上 launcher.log。",
   "The game could not read packs.rpf. Verify your game files and try again.": "游戏无法读取 packs.rpf。请验证游戏文件的完整性后重试。",
   "The game read only zeros from a compressed archive entry twice. Verify your game files and check the storage drive.": "游戏两次读取归档文件中的同一压缩条目时，读到的数据均为零。请验证游戏文件的完整性并检查存储驱动器。",
   "The picture's gamma, 2.4 at the title's default of 15 (gamma x 0.0533 + 1.6).": "调整画面的伽马。游戏默认设置为 15，对应伽马 2.4（设置值 × 0.0533 + 1.6）。",

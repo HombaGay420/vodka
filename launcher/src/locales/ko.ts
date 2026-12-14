@@ -1356,6 +1356,7 @@ export default {
   "The NVIDIA driver profile setting for shader heaps is not enabled for vodka.exe.": "vodka.exe의 NVIDIA 프로필에서 셰이더 힙 설정이 비활성화되어 있습니다.",
   "The NVIDIA driver profile setting for shader heaps is enabled for vodka.exe.": "vodka.exe의 NVIDIA 프로필에서 셰이더 힙 설정이 활성화되어 있습니다.",
   "The files the game checks at start are there.": "게임 시작 시 확인하는 필수 파일이 모두 존재합니다.",
+  "An access violation in the NVIDIA driver (nvwgf2umx.dll, 0xC0000005) preceded the game breakpoint (0x80000003). Include launcher.log in your report.": "게임 중단점(0x80000003)에 도달하기 전에 NVIDIA 드라이버에서 액세스 위반(nvwgf2umx.dll, 0xC0000005)이 발생했습니다. 문제를 신고할 때 launcher.log를 첨부하세요.",
   "The game could not read packs.rpf. Verify your game files and try again.": "게임에서 packs.rpf 파일을 읽지 못했습니다. 게임 파일의 무결성을 확인한 후 다시 시도하세요.",
   "The game read only zeros from a compressed archive entry twice. Verify your game files and check the storage drive.": "게임에서 아카이브의 압축된 항목을 두 번 읽었지만 두 번 모두 0만 반환되었습니다. 게임 파일의 무결성을 확인하고 저장 장치를 점검하세요.",
   "The picture's gamma, 2.4 at the title's default of 15 (gamma x 0.0533 + 1.6).": "화면 감마 밝기입니다 (게임 기본값 15 = 감마 2.4, 공식: 값 × 0.0533 + 1.6).",

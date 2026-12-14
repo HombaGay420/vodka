@@ -1170,6 +1170,7 @@ export default {
   "The change was not made (administrator approval canceled or failed).": "No se realizó el cambio. Se canceló la autorización de administrador o se produjo un error.",
   "The NVIDIA driver profile setting for shader heaps is not enabled for vodka.exe.": "El ajuste del montón de sombreadores del perfil de NVIDIA no está activo para vodka.exe.",
   "The files the game checks at start are there.": "Están presentes los archivos que el juego comprueba al iniciarse.",
+  "An access violation in the NVIDIA driver (nvwgf2umx.dll, 0xC0000005) preceded the game breakpoint (0x80000003). Include launcher.log in your report.": "Antes del punto de interrupción del juego (0x80000003) se produjo una infracción de acceso en el controlador de NVIDIA (nvwgf2umx.dll, 0xC0000005). Adjunta launcher.log a tu informe.",
   "The game could not read packs.rpf. Verify your game files and try again.": "El juego no pudo leer packs.rpf. Verifica los archivos del juego y vuelve a intentarlo.",
   "The game read only zeros from a compressed archive entry twice. Verify your game files and check the storage drive.": "El juego leyó dos veces una entrada comprimida de un archivo y en ambos casos solo obtuvo ceros. Verifica los archivos del juego y revisa la unidad de almacenamiento.",
   "This PC has more than one GPU. Windows may run the game on the integrated one (very slow, or 0xC0000409 crashes).": "Este PC tiene varias GPU. Windows podría ejecutar el juego con la integrada, lo que puede causar mucha lentitud o cierres con el error 0xC0000409.",
