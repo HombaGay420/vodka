@@ -68,7 +68,8 @@ pub(crate) fn isolated(setup: impl FnOnce(&mut Command, &Path), check: impl FnOn
 #[test]
 #[cfg(windows)]
 fn empty_config_has_the_windows_wire_defaults() {
-    let defaults = json!({
+    // Keep the full wire schema without hitting json! macro recursion as options grow.
+    let defaults: Value = serde_json::from_str(r#"{
         "language": "auto",
         "rememberWindowState": true,
         "theme": {"preset": "ember", "colors": {}},
@@ -91,7 +92,7 @@ fn empty_config_has_the_windows_wire_defaults() {
             "dsLightbar": "dynamic", "dsHaptics": true, "dstorageCacheGb": null,
             "useMfgUnlocker": true, "mfgUnlocker": ""
         }
-    });
+    }"#).unwrap();
     assert_eq!(to_value(Config::default()).unwrap(), defaults);
     assert_eq!(
         to_value(serde_json::from_str::<Config>("{}").unwrap()).unwrap(),
