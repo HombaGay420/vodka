@@ -1,26 +1,6 @@
 use super::*;
 
 #[test]
-fn anisotropy_matches_play_and_preparation_without_clearing_overrides() {
-    const KEY: &str = "LARP_ANISOTROPY";
-    assert!(!is_managed_larp_env(KEY));
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let mut config = shader_config(root);
-    for level in [DEFAULT, "2", "4", "8", "16", DEFAULT] {
-        config.launch.anisotropy = level.into();
-        for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
-            let child = prepare_command(&config, root, kind).unwrap();
-            let assignment = child.get_envs()
-                .find(|(name, _)| name.eq_ignore_ascii_case(KEY))
-                .map(|(_, value)| value);
-            let set = kind != Kind::Profile && level != DEFAULT;
-            assert_eq!(assignment, set.then_some(Some(std::ffi::OsStr::new(level))), "{kind:?}");
-        }
-    }
-}
-
-#[test]
 fn truekeys_requires_both_loaders_and_the_ini() {
     let temp = tempfile::tempdir().unwrap();
     let game = temp.path();
@@ -204,6 +184,26 @@ fn shader_preparation_forwards_the_profile_without_creating_it() {
     }
     assert!(!cfg.paths.data_dir.exists());
     assert!(!cfg.paths.game_dir.join("bindings.ini").exists());
+}
+
+#[test]
+fn anisotropy_matches_play_and_preparation_without_clearing_overrides() {
+    const KEY: &str = "LARP_ANISOTROPY";
+    assert!(!is_managed_larp_env(KEY));
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut config = shader_config(root);
+    for level in [DEFAULT, "2", "4", "8", "16", DEFAULT] {
+        config.launch.anisotropy = level.into();
+        for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
+            let child = prepare_command(&config, root, kind).unwrap();
+            let assignment = child.get_envs()
+                .find(|(name, _)| name.eq_ignore_ascii_case(KEY))
+                .map(|(_, value)| value);
+            let set = kind != Kind::Profile && level != DEFAULT;
+            assert_eq!(assignment, set.then_some(Some(std::ffi::OsStr::new(level))), "{kind:?}");
+        }
+    }
 }
 
 #[test]
