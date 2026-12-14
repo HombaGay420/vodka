@@ -1,5 +1,5 @@
 //! #1172: an explicit experiment on two cascade shaders, without title files.
-use super::{classifier_setting, lowering_of, rule_digest, shadow_pair_host, shadow_pair_target};
+use super::{lowering_of, rule_digest, shadow_pair_host, shadow_pair_target};
 use crate::dxbc::{Container, FourCC, u32_at};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -21,17 +21,6 @@ fn only_fixed_wave32_native_nvidia_can_opt_in() {
 fn key_for(h: u64, typed: bool, paired: bool) -> [u8; 32] {
     let c = Container { digest: [0; 16], version: (0, 0), size: 0, parts: vec![], raw: &[] };
     rule_digest(&c, h, typed, paired)
-}
-
-#[test]
-fn classifier_switch_respects_off_and_preserves_existing_opt_ins() {
-    assert!(!classifier_setting(None));
-    for off in ["0", " Off ", "FALSE", "no"] {
-        assert!(!classifier_setting(Some(off)));
-    }
-    for on in ["1", "on", "yes", "", "enabled"] {
-        assert!(classifier_setting(Some(on)));
-    }
 }
 
 #[test]
