@@ -2138,10 +2138,12 @@ fn streamline_frame(
         );
     });
     let has_hudless = hudless.is_some();
-    let ui_source = ui.as_ref().map(|((plane, _), _)| plane.texture.clone());
-    p.retire(Box::new((hudless, inputs.copies.clone(), ui_source)));
-    if ran && ui.is_some() && (!masked || !tagged) {
-        p.refuse_ui_alpha();
+    p.retire(Box::new((hudless, inputs.copies.clone())));
+    if let Some(((plane, _), _)) = ui {
+        p.retire(Box::new(plane.texture.clone()));
+        if ran && (!masked || !tagged) {
+            p.refuse_ui_alpha();
+        }
     }
     if work.output.is_some() || field_recorded {
         p.retire(Box::new((work, field.as_ref().filter(|_| field_recorded).cloned())));
