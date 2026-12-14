@@ -1971,7 +1971,7 @@ pub(crate) fn present(
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     let first = p.show(host, Shown::Generated(0));
-    schedule_remaining(&mut p.waiting, now, first, p.interval, each, &DROPPED);
+    schedule_remaining(&mut p.waiting, arrived, first, p.interval, each, &DROPPED);
     drop(presenting);
     WAITING.notify_one();
     true
