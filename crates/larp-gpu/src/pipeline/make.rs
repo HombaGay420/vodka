@@ -1687,6 +1687,8 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     let lazy = lazy_pipelines();
     let plan = predictions();
     START.call_once(|| {
+        // Listed jobs can finish before the progress thread gets its first timeslice.
+        let batch_from = FINISHED.load(Ordering::Relaxed);
         let replay_drawn = lazy
             && std::env::var_os("LARP_LAZY_DRAWN_REPLAY").is_some_and(|v| v == "1")
             && preload_floor_for(preload_no_depth_mode(), TIER_DRAWN).is_some()
@@ -1695,10 +1697,10 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         if lazy && !replay_drawn && !predict_list {
             set_worker_phase(&HOLD, true);
             tracing::info!(drawn = prior_draws().len(), "pipelines: selective startup for lazy compilation");
-            progress();
         } else {
             listed(lazy, replay_drawn, plan);
         }
+        progress(batch_from);
     });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
@@ -1921,7 +1923,6 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
     }
-    progress();
 }
 
 /// The once-only reader can still be resolving its first job when the
@@ -2182,12 +2183,10 @@ fn pipeline_banner_visible(
 /// Starts the thread that shows the queue's progress across the top of
 /// the picture while pipelines are being made, a bar and "made / of" for
 /// the batch since the queue was last empty, and that ends the hold.
-fn progress() {
+fn progress(mut batch_from: u64) {
     let banner = std::env::var("LARP_PIPELINE_BANNER").unwrap_or_default().trim().to_ascii_lowercase();
     let hide_banner = hide_pipeline_banner();
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(move || {
-        // What was finished when the batch began, and since when the queue is empty.
-        let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown = None;
         let mut stall = StallWatch::default();
