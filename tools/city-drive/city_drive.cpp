@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <initializer_list>
 #include <mutex>
 #include "natives.h"
 
@@ -24,12 +25,14 @@ extern "C" __declspec(dllexport) int CityDriveRequestV1(Moving begin, Finished e
     return 1;
 }
 
-// Ocean Beach landmarks from GTA VI Landmarks Data (gtadb.org, CC BY 4.0), south to north. The car drives through
-// each in turn; each is snapped to its nearest road node once the car is close enough for that road to be loaded.
+// Shore Dr, Ocean Beach, south to north: addresses on the street from GTA VI Landmarks Data (gtadb.org, CC BY 4.0).
+// They are building fronts, not the road: each is snapped to its nearest road node when the car is close enough
+// for that road to be loaded, and the start is found on the street, never on a roof.
 static constexpr Vector3 route[] = {
-    {1965.9f, -292.3f, 0},   // start
-    {1910.5f, 395.6f, 0},    // Shore Dr
-    {1813.8f, 1305.5f, 0},   // finish
+    {1970.2f, 8.1f, 0},     // The Sumerian Hotel (start)
+    {1910.5f, 395.6f, 0},   // Atlantis Hotel
+    {1947.9f, 680.4f, 0},   // Paramour Hotel
+    {2001.1f, 908.2f, 0},   // Dominion Hotel (finish)
 };
 static constexpr int route_len = sizeof route / sizeof *route;
 static constexpr uint64_t coquette = 0x96F79E5E3405B7E9ull;
@@ -56,9 +59,10 @@ static void release_model(uint64_t key) { vh::invoke<void>(0xD742B065B5269106ull
 static float flat(Vector3 a, Vector3 b) { return std::hypot(a.x - b.x, a.y - b.y); }
 static bool yes(BOOL b) { return (b & 255) != 0; }
 
-static bool ground_at(float x, float y, float* z) {
+// The highest solid surface below `from`. From 1000 m that is a roof; from just above street level, the street.
+static bool ground_at(float x, float y, float* z, float from = 30.f) {
     alignas(16) float found[4]{}, normal[4]{};
-    if (!yes(MISC::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD(Vector3{x, y, 1000.f},
+    if (!yes(MISC::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD(Vector3{x, y, from},
             reinterpret_cast<Any>(found), reinterpret_cast<Any>(normal))))
         return false;
     *z = found[0];
@@ -66,16 +70,38 @@ static bool ground_at(float x, float y, float* z) {
 }
 
 // The game writes a full 16-byte vector and a full cell for the heading: buffers sized for that.
-static bool road_node(Vector3 near_to, Vector3* node, float* heading) {
+static bool node_at(Vector3 probe, Vector3* node, float* heading, float within) {
     alignas(16) float pos[8]{}, hdg[4]{};
-    if (!yes(PATHFIND::GET_CLOSEST_VEHICLE_NODE_WITH_HEADING(near_to,
-            reinterpret_cast<Any>(pos), reinterpret_cast<Any>(hdg), 1, 3.f, FALSE)))
-        return false;
+    const bool ok = yes(PATHFIND::GET_CLOSEST_VEHICLE_NODE_WITH_HEADING(probe,
+        reinterpret_cast<Any>(pos), reinterpret_cast<Any>(hdg), 1, 3.f, FALSE));
     const Vector3 n{pos[0], pos[1], pos[2]};
-    if (!std::isfinite(n.x) || !std::isfinite(n.y) || !std::isfinite(n.z) || flat(near_to, n) > 150.f) return false;
+    if (!ok || !std::isfinite(n.x) || !std::isfinite(n.y) || !std::isfinite(n.z) || (n.x == 0 && n.y == 0) ||
+        flat(probe, n) > within)
+        return false;
     *node = n;
-    if (heading) *heading = hdg[0];
+    if (heading) {
+        float h = hdg[0];
+        if (std::isfinite(h) && std::fabs(h) <= 6.3f) h *= 57.29578f;  // radians in this build: the setters take degrees
+        *heading = std::isfinite(h) ? h : 0.f;
+    }
     return true;
+}
+
+// The nearest road node to a point: probed at street heights and, failing that, on a ring around it.
+static bool road_node(Vector3 near_to, Vector3* node, float* heading) {
+    for (float z : {near_to.z, 2.f, 6.f, 12.f})
+        if (node_at(Vector3{near_to.x, near_to.y, z}, node, heading, 150.f)) return true;
+    for (float r : {25.f, 50.f})
+        for (int i = 0; i < 8; ++i) {
+            const float a = i * 0.785398f;
+            if (node_at(Vector3{near_to.x + r * std::cos(a), near_to.y + r * std::sin(a), near_to.z}, node, heading, 150.f + r))
+                return true;
+        }
+    return false;
+}
+
+static float heading_to(Vector3 from, Vector3 to) {
+    return std::atan2(-(to.x - from.x), to.y - from.y) * 57.29578f;  // the game's heading: 0 north, counter-clockwise
 }
 
 static void place(const Ped& ped, Vector3 at) { ENTITY::SET_ENTITY_COORDS(ped, at, FALSE, FALSE, FALSE, FALSE, -1.f); }
@@ -92,7 +118,7 @@ static bool teleport_player(const Ped& ped, float x, float y, float* ground) {
             while (GetTickCount64() < step) {
                 place(ped, Vector3{x, y, h});
                 STREAMING::REQUEST_COLLISION_AT_COORD(Vector3{x, y, h});
-                if (ground_at(x, y, ground)) { found = true; break; }
+                if (ground_at(x, y, ground, 30.f) || ground_at(x, y, ground, 80.f)) { found = true; break; }
                 WAIT(0);
             }
             if (found) break;
@@ -106,7 +132,7 @@ static bool teleport_player(const Ped& ped, float x, float y, float* ground) {
         STREAMING::REQUEST_COLLISION_AT_COORD(Vector3{x, y, *ground});
         WAIT(0);
         float again;
-        if (ground_at(x, y, &again) && std::fabs(again - *ground) > 0.3f) *ground = again;
+        if (ground_at(x, y, &again, *ground + 5.f) && std::fabs(again - *ground) > 0.3f) *ground = again;
     } while (!yes(ENTITY::HAS_COLLISION_LOADED_AROUND_ENTITY(ped)) && GetTickCount64() < settle);
     return true;
 }
@@ -152,13 +178,19 @@ static bool drive(Moving begin) {
     bool have_road = false;
     while (!(have_road = road_node(Vector3{route[0].x, route[0].y, ground}, &start, &heading)) && GetTickCount64() < until)
         WAIT(0);
-    if (!have_road) {
-        release_player(ped);
-        logLine("CityDrive: no road node at the start");
-        showNotification("City benchmark: could not resolve the Ocean Beach road.");
-        return false;
+    if (have_road) {
+        // Stand on that road, so the car spawns where the world around it has loaded.
+        float road_ground = start.z;
+        if (ground_at(start.x, start.y, &road_ground, start.z + 3.f)) start.z = road_ground;
+        place(ped, Vector3{start.x, start.y, start.z + 1.f});
+        log("CityDrive: start road %.1f %.1f %.1f heading %.1f", start.x, start.y, start.z, heading);
+    } else {
+        // No road node answered: start on the street where the player stands, facing the next point.
+        start = Vector3{route[0].x, route[0].y, ground};
+        heading = heading_to(start, route[1]);
+        log("CityDrive: no road node at the start; starting at %.1f %.1f %.1f facing %.1f", start.x, start.y, start.z, heading);
     }
-    log("CityDrive: start road %.1f %.1f %.1f heading %.1f", start.x, start.y, start.z, heading);
+    WAIT(0);
 
     request_model(coquette);
     until = GetTickCount64() + 15000;
@@ -218,7 +250,9 @@ static bool drive(Moving begin) {
             started = true;
             until = GetTickCount64() + 300000;
         }
-        if (!snapped && flat(pos, route[leg]) < snap_within) {
+        static ULONGLONG next_snap = 0;
+        if (!snapped && flat(pos, route[leg]) < snap_within && GetTickCount64() >= next_snap) {
+            next_snap = GetTickCount64() + 500;
             Vector3 node{};
             if (road_node(Vector3{route[leg].x, route[leg].y, pos.z}, &node, nullptr)) {
                 target = node;
@@ -228,7 +262,9 @@ static bool drive(Moving begin) {
             }
         }
         const bool last = leg == route_len - 1;
-        if (snapped && flat(pos, target) < (last ? arrive_within : pass_within)) {
+        // Unsnapped (no road node answered), the point itself counts, a little more loosely.
+        const float reach = (last ? arrive_within : pass_within) * (snapped ? 1.f : 2.5f);
+        if (flat(pos, target) < reach) {
             if (last) { arrived = started; break; }
             ++leg;
             snapped = false;
