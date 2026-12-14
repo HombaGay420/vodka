@@ -2653,7 +2653,7 @@ pub(crate) fn set_glass_safe_device(device: u32) {
     GLASS.device.store(device, Ordering::Relaxed);
 }
 
-fn glass_safe_device(device: u32) -> bool {
+fn is_rdna3_device(device: u32) -> bool {
     // Radeon RX display IDs from pciutils/pciids (vendor 1002). Use explicit
     // IDs because the RX 7600M XT (0x73F0) falls among the older Navi IDs.
     matches!(
@@ -2684,7 +2684,7 @@ impl GlassPolicy {
             return false;
         }
         let device = self.device.load(Ordering::Relaxed);
-        let safe = glass_safe_device(device);
+        let safe = is_rdna3_device(device);
         // Report what this process actually received on the first glass decision (#1142).
         let asked = self.asked.get_or_init(|| {
             let (asked, setting) = glass_override(read());
@@ -2839,9 +2839,17 @@ fn worker_plan(
     }
 }
 
+fn automatic_workers(amd: bool, device: u32, cores: Option<usize>) -> WorkerPolicy {
+    // Keep the conservative compiler limit on unknown and older AMD GPUs.
+    if amd && !is_rdna3_device(device) {
+        return WorkerPolicy::Amd;
+    }
+    cores.map_or(if amd { WorkerPolicy::Amd } else { WorkerPolicy::Default }, WorkerPolicy::Balanced)
+}
+
 /// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
 /// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
-/// `balanced` opts into core + half-SMT sizing on Windows, even on AMD.
+/// Without an override, use core + half-SMT sizing where topology is known.
 fn worker_count() -> WorkerPlan {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
@@ -2850,13 +2858,6 @@ fn worker_count() -> WorkerPlan {
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
     let mode = env_val.as_deref().map(|s| s.trim().to_ascii_lowercase());
-    let policy = if let Some(cores) = mode.as_deref().filter(|m| *m == "balanced").and_then(|_| physical_cores(logical)) {
-        WorkerPolicy::Balanced(cores)
-    } else if larp_shader::emit::host_is_amd() {
-        WorkerPolicy::Amd
-    } else {
-        WorkerPolicy::Default
-    };
     let asked = match mode.as_deref() {
         Some("low") => Some((logical / 4).max(1)),
         Some("medium" | "med") => Some((logical / 2).max(2)),
@@ -2864,6 +2865,15 @@ fn worker_count() -> WorkerPlan {
         Some("max" | "full") => Some(logical.clamp(2, 32)),
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
+    };
+    let policy = if asked.is_some() {
+        WorkerPolicy::Default
+    } else {
+        automatic_workers(
+            larp_shader::emit::host_is_amd(),
+            GLASS.device.load(Ordering::Relaxed),
+            physical_cores(logical),
+        )
     };
     let avail_phys = memory_status().map(|m| m.ull_avail_phys);
     let in_world = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
@@ -3398,7 +3408,7 @@ mod tests {
     #[test]
     fn glass_prepass_defaults_to_known_rdna3_devices() {
         for id in [0x744C, 0x747E, 0x73F0, 0x7480, 0x7483, 0x7499, 0x749F] {
-            assert!(glass_safe_device(id), "{id:#06x}");
+            assert!(is_rdna3_device(id), "{id:#06x}");
         }
         // Navi 21–24 were previously enabled. The compiler can hang during preparation.
         for id in [0x73A5, 0x73AF, 0x73BF, 0x73DF, 0x73EF, 0x73FF, 0x7424, 0x743F] {
@@ -3411,7 +3421,7 @@ mod tests {
         }
         // Unset, APU, RDNA 1, USB, Instinct, unknown, RX 9070 and RX 9060.
         for id in [0, 0x164E, 0x731F, 0x73A4, 0x7408, 0x74A1, 0x74FF, 0x7550, 0x7590] {
-            assert!(!glass_safe_device(id), "{id:#06x}");
+            assert!(!is_rdna3_device(id), "{id:#06x}");
         }
     }
 
@@ -3855,6 +3865,18 @@ mod tests {
         assert!(queue.compiling.is_empty());
     }
 
+
+    #[test]
+    fn automatic_pipeline_workers_use_topology_without_an_override() {
+        let limits = |amd, device, cores| {
+            worker_limits(24, Some(63), None, automatic_workers(amd, device, cores))
+        };
+        assert_eq!(limits(true, 0x747E, Some(12)), (18, 18));
+        assert_eq!(limits(true, 0x747E, None), (8, 8));
+        assert_eq!(limits(true, 0, Some(12)), (8, 8));
+        assert_eq!(limits(false, 0, Some(12)), (18, 18));
+        assert_eq!(limits(false, 0, None), (16, 16));
+    }
 
     #[test]
     fn balanced_workers_respect_cpu_and_memory_limits() {
