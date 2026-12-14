@@ -245,6 +245,7 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_SMT_OFF_TUNING=1` | Experimental on native Windows x64 with at least six matching cores and one logical processor per core. Allow more automatic command translators and more general pipeline work during gameplay. Keeps manual thread limits. May increase CPU contention. Defaults to off and skips restricted or unknown topologies. |
 | `LARP_KEEP_GRAPHICS_PIPELINES=base` | Keep extra base pipelines in RAM. `all` adds quad variants. Both can increase startup time and memory use. Extra retention stops below 4 GiB of physical or commit headroom. Leave unset for selective preloading. |
 | `LARP_RR_PREWARM_SR=0` | Skip early creation of the fallback upscaler on high-memory GPUs. |
+| `LARP_MIP_BIAS=auto-soft` | Under **Advanced**, Automatic mip bias uses log₂(render width / display width) for eligible dynamic samplers when created. It replaces the saved manual launcher offset and adds to the game's own bias. At 1712 → 2560 this adds about −0.58. It may sharpen details or increase shimmer. Off by default. |
 | `LARP_DLSS_KEEP_SR=0` | Release Super Resolution while Ray Reconstruction is active to conserve VRAM. A transition can take longer. |
 | `LARP_FRAME_GENERATION_UI=1` | Experimental DLSS-G HUD and subtitle recomposition. Requires one existing supported UI plane, a matching HUD-less scene and no visible host panel. The opacity mask uses about 8 MiB at 4K, plus SDK copies. Off by default. |
 
