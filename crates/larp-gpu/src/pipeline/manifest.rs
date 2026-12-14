@@ -151,6 +151,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_VSYNC",
     // Only dynamic sampler descriptors use this offset.
     "LARP_MIP_BIAS",
+    "LARP_MAX_FPS",
     "LARP_NO_TEARING",
     "LARP_PERF_OVERLAY",
     "LARP_PANEL_SCALE",
@@ -920,7 +921,7 @@ mod tests {
             decode(&bytes, &changed.identity())
         };
         for key in [
-            "LARP_HDR_PAPER_WHITE",
+            "LARP_HDR_PAPER_WHITE", "LARP_MAX_FPS",
             "LARP_NO_TEARING", "LARP_PERF_OVERLAY", "LARP_PANEL_SCALE", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET",
             "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
