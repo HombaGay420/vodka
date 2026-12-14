@@ -335,3 +335,21 @@ test('automatic Play rechecks the prepared cache after pending writes', async ()
   await s.launchProcess('play')
   assert.deepEqual(s.started, ['F:/changed'])
 })
+
+test('missing Agility SDK offers repair for the selected runner only', async () => {
+  for (const kind of ['play', 'shaders']) {
+    const s = fixture()
+    s.config.paths.larpExe = 'D:/other/vodka.exe'
+    s.invoke = async () => { throw 'missing-agility-core: D3D12Core.dll is missing or empty' }
+    s.setNotice = (message, error, actions) => { s.notice = { message, error, actions } }
+    await s.launchProcess(kind)
+    assert.match(s.notice.message, /D3D12Core[.]dll/)
+    assert.ok(s.notice.message.includes(s.config.paths.larpExe))
+    assert.equal(s.notice.actions[0].action, 'notice-open-runtimes')
+    assert.equal(s.starting, false)
+    s.invoke = async () => { throw 'unrelated error' }
+    await s.launchProcess(kind)
+    assert.equal(s.notice.message, 'unrelated error')
+    assert.equal(s.notice.actions, undefined)
+  }
+})
