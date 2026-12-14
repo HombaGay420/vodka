@@ -397,7 +397,7 @@ pub const SETTINGS: &[Setting] = &[
         // setting as it is). rdev_init makes the window and the back
         // buffers at the config's size, once; nothing makes the back
         // buffers again for a changed size. For unlisted sizes (16:10
-        // and 3440x1440), `apps/larp` starts `larp-ultrawide`'s any-resolution
+        // and the 4:3 and 21:9 presets), `apps/larp` starts `larp-ultrawide`'s any-resolution
         // patches for them, which put the size in the list and give the
         // camera, the UI and the render pools its aspect.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
@@ -405,6 +405,7 @@ pub const SETTINGS: &[Setting] = &[
             c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
             c("3440x1440", size(3440, 1440)),
+            c("2752x2064", size(2752, 2064)),
             c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
             c("1920x1200", size(1920, 1200)),
@@ -921,7 +922,7 @@ mod tests {
             assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
             // Only offer unlisted sizes covered by the hosted patches.
             if !title_lists(w, h) {
-                assert!(w * 10 == h * 16 || (w, h) == (3440, 1440), "{w}x{h}");
+                assert!(w * 10 == h * 16 || matches!((w, h), (3440, 1440) | (2752, 2064)), "{w}x{h}");
                 assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));
             }
         }
@@ -932,6 +933,9 @@ mod tests {
         assert_eq!(ui_plane(1920, 1080), (3840, 2160));
         assert_eq!(output_choice(" 2560x1600 "), Some((2560, 1600)));
         assert!(!title_lists(2560, 1600));
+        assert_eq!(output_choice(" 2752X2064 "), Some((2752, 2064)));
+        assert!(!title_lists(2752, 2064));
+        assert_eq!(ui_plane(2752, 2064), (3840, 2880));
         assert_eq!(output_choice("3441x1440"), None);
     }
 
