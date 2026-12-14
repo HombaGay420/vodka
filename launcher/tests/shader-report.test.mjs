@@ -33,7 +33,7 @@ async function fixture() {
     },
     el: id => ({ 'shader-drawer': {}, 'shader-result': result, 'shader-result-text': summary })[id],
     updateChrome() { state.updateShaderDrawer() }, pathsReady,
-    setNotice(text) { state.notice = text }, refineFailureNotice: p => ({ text: p.message }), refreshSettings() {},
+    setNotice(text) { state.notice = text }, refineFailureNotice: p => ({ text: p.message }), refreshSettings() {}, refreshBindings() {},
     flushPendingWrites: async () => {},
     invoke(command, args) { calls.push([command, args?.kind]) },
     async prepare() {
