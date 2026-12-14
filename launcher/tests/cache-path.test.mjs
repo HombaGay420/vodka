@@ -1,20 +1,17 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
 import { Script } from 'node:vm'
 import ts from 'typescript'
+import { launcherScript, statements } from './launcher-source.mjs'
 import { pathFields, gameTabPathKeys } from '../src/controls.ts'
 
 // Run delegated handlers and readiness redraws against deferred IPC, without Tauri.
-const main = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest)
-const names = ['preparationKey', 'launchProcess', 'saveConfig', 'wireEvents', 'runAction', 'changePath', 'savePath', 'pickPath', 'setUpdateEditingLocked',
+const names = ['launchProcess', 'saveConfig', 'wireEvents', 'handleBindingClick', 'handleBindingChange', 'handleBindingRange', 'runAction', 'changePath', 'savePath', 'pickPath', 'setUpdateEditingLocked',
   'refreshReady', 'pathIndicator', 'renderPathSettingRow', 'replaceContent']
-const handlers = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
-const script = new Script(ts.transpileModule(handlers.map(node => node.getText(main)).join('\n'), {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-}).outputText, { filename: 'main.ts:cache-path' })
+const script = new Script(launcherScript(handlers.map(node => node.getText()).join('\n')), { filename: 'launcher:cache-path' })
 
 function fixture() {
   const events = {}, capture = {}, checks = [], opened = [], saves = []
@@ -28,11 +25,10 @@ function fixture() {
   const button = Object.assign(new HTMLElement({ action: 'open-cache' }), { id: 'open-cache', isConnected: true })
   const label = {}, dot = {}
   const state = {
-    pathFields, gameTabPathKeys, pathStates: { cacheDir: { state: 'missing', detail: 'Not set' } },
-    config: { paths: { cacheDir: input.value }, launch: { prepareMode: 'full' } },
-    ready: false, pathsReady: () => true, shaderRun: undefined,
+    requiredSetupFailure: () => undefined, pathFields, gameTabPathKeys, pathStates: { cacheDir: { state: 'missing', detail: 'Not set' } },
+    config: { paths: { cacheDir: input.value } }, ready: false, pathsReady: () => true,
     updateInstalling: false, updateRevision: 0, cacheEdit: undefined, capturingBind: null, capturedButton: null,
-    tab: 'Settings', settingsTab: 'game', HTMLElement, icons: {}, t: String, tx: String, esc: String, backendText: String,
+    tab: 'Settings', settingsTab: 'folders', HTMLElement, icons: {}, t: String, tx: String, esc: String, backendText: String,
     el: id => ({ 'path-cacheDir': input, 'open-cache': button, 'path-state-cacheDir': label, 'path-dot-cacheDir': dot })[id],
     app: { addEventListener(type, handler) { events[type] = handler } },
     document: { addEventListener(type, handler) { capture[type] = handler }, querySelectorAll: () => [] },
@@ -40,7 +36,7 @@ function fixture() {
     drawSettingsTabContent() { button.isConnected = false },
     updateChrome() {}, setNotice(message) { state.notice = message },
     started: [], starting: false, runtimeBusy: false, modsBusy: false, telemetry: {},
-    resetLiveMetrics() {}, isBusyProcess: () => state.starting, flushPendingWrites: () => state.configQueue,
+    requestPreparation() {}, setPlayWhenDone() {}, resetLiveMetrics() {}, isBusyProcess: () => state.starting, flushPendingWrites: () => state.configQueue,
     cacheWrite: undefined, structuredClone, configQueue: Promise.resolve(), savingCount: 0,
     updateSyncPill() {}, flashSaved() {}, reportSaveFailure(error) { state.notice = error },
     open: () => state.pick,
@@ -324,4 +320,18 @@ test('Apply NV Profile needs only the executable even after a rejected cache edi
   await tick()
   await s.launchProcess('profile')
   assert.equal(s.started.length, 1)
+})
+
+test('automatic Play rechecks the prepared cache after pending writes', async () => {
+  const s = fixture(), write = Promise.withResolvers()
+  s.configQueue = write.promise
+  s.preparationInputs = () => s.config.paths.cacheDir
+  const launch = s.launchProcess('play', false, s.preparationInputs())
+  s.config.paths.cacheDir = 'F:/changed'
+  write.resolve()
+  await launch
+  assert.deepEqual(s.started, [])
+  assert.equal(s.starting, false)
+  await s.launchProcess('play')
+  assert.deepEqual(s.started, ['F:/changed'])
 })

@@ -60,12 +60,6 @@ export class ShaderStats {
     return this.compatibility ? 'Translated' : 'Processed'
   }
 
-  get canAutoPlay(): boolean {
-    // The preparer can exit successfully with no containers or only skips.
-    return this.total != null && this.total > 0 && this.done != null && this.done > (this.skipped ?? 0)
-      && (this.compatibility || this.done === this.total)
-  }
-
   summary(interrupted: boolean, t: (text: string) => string = text => text, locale?: string): string {
     const incomplete = interrupted || (!this.compatibility && this.done != null && this.total != null && this.done < this.total)
     const parts = [incomplete ? t('Shader preparation incomplete') : t('Shader preparation finished')]
