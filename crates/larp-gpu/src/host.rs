@@ -7088,6 +7088,9 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
     note_hitch_us(HITCH_GPU_WAIT, us);
+    if let Some(t) = hitch_detail::enabled() {
+        t.relay(why, us);
+    }
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -11901,6 +11904,9 @@ impl Host {
         SUBMISSION_US[1].fetch_add(gpu_us, Ordering::Relaxed);
         note_hitch_us(HITCH_PREP, prep_us);
         note_hitch_us(HITCH_GPU_WAIT, gpu_us);
+        if let Some(t) = detail {
+            t.synchronous(gpu_us);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -15429,7 +15435,8 @@ impl Meter {
                     making = crate::pipeline::making(),
                     "hitch: frame interval exceeded threshold"
                 );
-                if let Some([lock, setup, refresh, send, queue]) = detail {
+                if let Some(sample) = detail {
+                    let [lock, setup, refresh, send, queue] = sample.phases;
                     tracing::warn!(
                         dt_ms = format_args!("{:.1}", f64::from(dt_us) / 1e3),
                         submit_lock_ms = format_args!("{lock:.2}"),
@@ -15437,6 +15444,10 @@ impl Meter {
                         prep_refresh_ms = format_args!("{refresh:.2}"),
                         prep_send_ms = format_args!("{send:.2}"),
                         async_submit_ms = format_args!("{queue:.2}"),
+                        sync_submit_ms = format_args!("{:.2}", sample.synchronous_ms),
+                        relay_wait_ms = format_args!("{:.2}", sample.relay_ms),
+                        top_relay_reason = sample.largest_reason,
+                        top_relay_ms = format_args!("{:.2}", sample.largest_ms),
                         "submission detail for long frame"
                     );
                 }
