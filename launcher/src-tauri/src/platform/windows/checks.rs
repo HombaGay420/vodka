@@ -500,7 +500,28 @@ pub(crate) fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
 
 /// Best effort only. Per-process counters can include shared allocations,
 /// so never subtract their sum from the adapter budget.
-fn check_gpu_apps() -> Option<Check> {
+fn check_gpu_apps() -> Check {
+    let detail = gpu_app_snapshot().unwrap_or_else(|| "GPU process counters unavailable or timed out.".to_owned());
+    Check::new("gpuapps", "Dedicated GPU memory by app", Status::Info, detail)
+}
+
+fn gpu_app_detail(text: &str) -> String {
+    let apps = text.lines().map(str::trim).filter(|s| !s.is_empty()).take(3).collect::<Vec<_>>();
+    if apps.is_empty() {
+        return "No matching apps found among the sampled processes (128 MiB minimum).".to_owned();
+    }
+    format!("Your session across all GPUs (snapshot). Redact app names before sharing this report: {}.", apps.join(", "))
+}
+
+#[test]
+fn gpu_app_report_distinguishes_empty_samples_and_warns_before_sharing_names() {
+    assert!(gpu_app_detail(" \r\n").contains("No matching apps"));
+    let detail = gpu_app_detail("a.exe (250 MiB)\r\n\nb.exe (150 MiB)\r\n");
+    assert!(detail.contains("Redact app names"));
+    assert!(detail.ends_with("a.exe (250 MiB), b.exe (150 MiB)."));
+}
+
+fn gpu_app_snapshot() -> Option<String> {
     use std::{process::Stdio, time::{Duration, Instant}};
 
     let script = r#"
@@ -555,15 +576,7 @@ foreach ($item in ($usage.GetEnumerator() | Sort-Object Value -Descending | Sele
     }
     let output = child.wait_with_output().ok()?;
     let text = std::str::from_utf8(&output.stdout).ok()?.trim();
-    if text.is_empty() {
-        return None;
-    }
-    Some(Check::new(
-        "gpuapps",
-        "Dedicated GPU memory by app",
-        Status::Info,
-        format!("Your session across all GPUs (snapshot): {}.", text.lines().collect::<Vec<_>>().join(", ")),
-    ))
+    Some(gpu_app_detail(text))
 }
 
 /// Every check, for the launcher's config and the settings it read.
@@ -571,7 +584,7 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
     let facts = facts();
     let procs = processes();
     let mut checks = vec![check_gpu(&facts)];
-    checks.extend(check_gpu_apps());
+    checks.push(check_gpu_apps());
     checks.extend(check_driver(&facts));
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_pagefile(&facts));
