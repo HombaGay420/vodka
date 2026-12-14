@@ -1019,10 +1019,18 @@ impl Diagnostics {
         if line.source != "stderr" || trimmed.is_empty() {
             return;
         }
+        // A plain exit 1 must end with the diagnostic, not an earlier warning
+        // or text quoted by the title. Tracing may prepend a UTC timestamp.
+        let trace = trimmed
+            .split_once(' ')
+            .filter(|(stamp, _)| {
+                stamp.ends_with('z') && stamp.starts_with(|c: char| c.is_ascii_digit())
+            })
+            .map_or(trimmed, |(_, rest)| rest.trim_start());
         // #1990: a compiler may abort without a loader crash header.
         // Match only the last nonempty stderr line from this child.
         self.terminal_compiler_error =
-            trimmed == "internal compiler error, abnormal program termination";
+            trace == "internal compiler error, abnormal program termination";
         // anyhow may append a backtrace to the final error. Only accept
         // its header after an actual terminal diagnostic, and only numbered
         // frames and source locations after that header. Later errors win.
@@ -1037,14 +1045,6 @@ impl Diagnostics {
             return;
         }
         self.terminal_backtrace = false;
-        // A plain exit 1 must end with the diagnostic, not an earlier warning
-        // or text quoted by the title. Tracing may prepend a UTC timestamp.
-        let trace = trimmed
-            .split_once(' ')
-            .filter(|(stamp, _)| {
-                stamp.ends_with('z') && stamp.starts_with(|c: char| c.is_ascii_digit())
-            })
-            .map_or(trimmed, |(_, rest)| rest.trim_start());
         if self.fault.is_empty() {
             self.observe_storage(trace);
         }
@@ -2594,9 +2594,13 @@ mod tests {
         let code = 0xC000_0409;
         let message = diagnose(Kind::Play, code, &["loading", marker]);
         assert!(message.contains("internal compiler error") && message.contains("0xC0000409"));
+        let stamped = format!("2026-12-14T11:24:59.003Z  {marker}");
+        assert_eq!(diagnose(Kind::Play, code, &[&stamped]), message);
         for other in [
             diagnose(Kind::Play, code, &[]),
             diagnose(Kind::Play, code, &[marker, "continued"]),
+            diagnose(Kind::Play, code, &[&stamped, "continued"]),
+            diagnose(Kind::Play, code, &[&format!("2026-12-14T11:24:59Z title said: {marker}")]),
             diagnose(Kind::Play, code, &[&format!("title said: {marker}")]),
             diagnose(Kind::Play, code, &[IMPORT_TRAP, marker]),
             diagnose(Kind::Play, 101, &[marker]),
