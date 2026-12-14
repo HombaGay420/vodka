@@ -235,8 +235,14 @@ fn sha256(dir: &Path, names: &[String]) -> Vec<String> {
             "-NonInteractive",
             "-Command",
             r#"$ErrorActionPreference = 'Stop'
-            foreach ($name in $env:VODKA_HASH_FILES.Split('|')) {
-                (Get-FileHash -LiteralPath $name -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try {
+                foreach ($name in $env:VODKA_HASH_FILES.Split('|')) {
+                    $bytes = [System.IO.File]::ReadAllBytes($name)
+                    [System.BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+                }
+            } finally {
+                $sha.Dispose()
             }"#,
         ])
         .env("VODKA_HASH_FILES", names.join("|"))
