@@ -3047,7 +3047,7 @@ pub(crate) fn set_glass_safe_device(device: u32) {
     GLASS.device.store(device, Ordering::Relaxed);
 }
 
-fn glass_safe_device(device: u32) -> bool {
+fn is_rdna3_device(device: u32) -> bool {
     // Radeon RX display IDs from pciutils/pciids (vendor 1002). Use explicit
     // IDs because the RX 7600M XT (0x73F0) falls among the older Navi IDs.
     matches!(
@@ -3078,7 +3078,7 @@ impl GlassPolicy {
             return false;
         }
         let device = self.device.load(Ordering::Relaxed);
-        let safe = glass_safe_device(device);
+        let safe = is_rdna3_device(device);
         // Report what this process actually received on the first glass decision (#1142).
         let asked = self.asked.get_or_init(|| {
             let (asked, setting) = glass_override(read());
@@ -3126,13 +3126,65 @@ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
-// AMD's driver compiler can crash with more than eight jobs in flight
-// (larp #208). Keep explicit overrides and the lower memory caps.
-fn worker_limits(logical: usize, ram_gib: Option<u64>, asked: Option<usize>, amd: bool) -> (usize, usize) {
+// A single Windows processor group has at most 64 logical processors.
+// Reject incomplete topology (including restricted parallelism).
+#[cfg(all(windows, target_pointer_width = "64"))]
+fn physical_cores(logical: usize) -> Option<usize> {
+    use windows_sys::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, RelationProcessorCore};
+
+    let mut records = [[0u64; 6]; 64];
+    let mut bytes = std::mem::size_of_val(&records) as u32;
+    // SAFETY: the aligned output buffer covers the supplied byte count.
+    let ok = unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, records.as_mut_ptr().cast(), &mut bytes) };
+    if ok == 0 || bytes == 0 || bytes % 48 != 0 {
+        return None;
+    }
+    let count = bytes as usize / 48;
+    let mut seen = 0u64;
+    for row in records.get(..count)? {
+        // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX with one GROUP_AFFINITY.
+        let mask = row[4];
+        if row[0] != 48u64 << 32 || row[3] >> 48 != 1 || row[5] as u16 != 0 || mask == 0 || seen & mask != 0 {
+            return None;
+        }
+        seen |= mask;
+    }
+    (seen.count_ones() as usize == logical).then_some(count)
+}
+
+#[cfg(not(all(windows, target_pointer_width = "64")))]
+fn physical_cores(_: usize) -> Option<usize> {
+    None
+}
+
+#[derive(Clone, Copy)]
+enum WorkerPolicy {
+    Default,
+    // More than eight concurrent jobs can crash the AMD compiler (larp #208).
+    Amd,
+    Balanced(usize),
+}
+
+fn worker_limits(logical: usize, ram_gib: Option<u64>, asked: Option<usize>, policy: WorkerPolicy) -> (usize, usize) {
     if let Some(n) = asked {
         return (n, n);
     }
-    let cap = if amd { 8 } else { usize::MAX };
+    let cap = match policy {
+        WorkerPolicy::Default => usize::MAX,
+        WorkerPolicy::Amd => 8,
+        WorkerPolicy::Balanced(cores) => {
+            // One worker per core plus half the extra SMT contexts.
+            let cpu = cores + logical.saturating_sub(cores) / 2;
+            // Keep the small-memory tiers. Budget 3 GiB installed per
+            // worker above 32 GiB, then fit to actual free RAM as usual.
+            let memory = match ram_gib {
+                Some(gib) if gib > 32 => (gib / 3).min(24) as usize,
+                _ => memory_cap(ram_gib),
+            };
+            let n = cpu.min(logical).min(memory).max(1);
+            return (n, n);
+        }
+    };
     (default_workers_for(logical, ram_gib).min(cap), hold_workers_for(logical, ram_gib).min(cap))
 }
 
@@ -3166,12 +3218,12 @@ fn worker_plan(
     logical: usize,
     ram_gib: Option<u64>,
     asked: Option<usize>,
-    amd: bool,
+    policy: WorkerPolicy,
     avail_phys: Option<u64>,
     in_world: Option<usize>,
     recover: bool,
 ) -> WorkerPlan {
-    let limits = worker_limits(logical, ram_gib, asked, amd);
+    let limits = worker_limits(logical, ram_gib, asked, policy);
     let (steady, initial) = if asked.is_some() { limits } else { fit_to_free_ram(limits, avail_phys) };
     WorkerPlan {
         // Never let reserve threads raise the retirement threshold.
@@ -3183,11 +3235,12 @@ fn worker_plan(
 
 /// A launcher ceiling can only lower the automatically fitted plan.
 /// Keep the cap on recovery threads too, even with an explicit in-world override.
+/// `automatic` is the policy used when no explicit worker count is asked for.
 fn configured_workers(
     setting: Option<&str>,
     logical: usize,
     ram_gib: Option<u64>,
-    amd: bool,
+    automatic: WorkerPolicy,
     avail_phys: Option<u64>,
     in_world: Option<usize>,
     recover: bool,
@@ -3201,7 +3254,8 @@ fn configured_workers(
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
-    let mut plan = worker_plan(logical, ram_gib, asked, amd, avail_phys, in_world, recover);
+    let policy = if asked.is_some() { WorkerPolicy::Default } else { automatic };
+    let mut plan = worker_plan(logical, ram_gib, asked, policy, avail_phys, in_world, recover);
     if let Some(limit) = value.as_deref().and_then(|v| v.strip_prefix("limit:"))
         .and_then(|n| n.trim().parse::<usize>().ok()).filter(|&n| n > 0)
     {
@@ -3212,8 +3266,17 @@ fn configured_workers(
     plan
 }
 
+fn automatic_workers(amd: bool, device: u32, cores: Option<usize>) -> WorkerPolicy {
+    // Keep the conservative compiler limit on unknown and older AMD GPUs.
+    if amd && !is_rdna3_device(device) {
+        return WorkerPolicy::Amd;
+    }
+    cores.map_or(if amd { WorkerPolicy::Amd } else { WorkerPolicy::Default }, WorkerPolicy::Balanced)
+}
+
 /// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
 /// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
+/// Without an override, use core + half-SMT sizing where topology is known.
 fn worker_count() -> WorkerPlan {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
@@ -3227,9 +3290,12 @@ fn worker_count() -> WorkerPlan {
     let recover = startup_active()
         && std::env::var_os("LARP_PIPELINE_RECOVERY").is_some_and(|v| v == "1")
         && !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).reserves_retired;
-    let plan = configured_workers(
-        env_val.as_deref(), logical, ram_gib, larp_shader::emit::host_is_amd(), avail_phys, in_world, recover,
+    let automatic = automatic_workers(
+        larp_shader::emit::host_is_amd(),
+        GLASS.device.load(Ordering::Relaxed),
+        physical_cores(logical),
     );
+    let plan = configured_workers(env_val.as_deref(), logical, ram_gib, automatic, avail_phys, in_world, recover);
     tracing::info!(
         workers = plan.steady, while_held = plan.initial, logical,
         ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),
@@ -3764,15 +3830,16 @@ mod tests {
     #[test]
     fn launcher_worker_limit_only_reduces_the_fitted_counts() {
         const GIB: u64 = 1 << 30;
+        let policy = |amd| if amd { WorkerPolicy::Amd } else { WorkerPolicy::Default };
         for logical in [1, 4, 8, 16, 32, 64] {
             for ram in [None, Some(16), Some(32), Some(128)] {
                 for amd in [false, true] {
                     for free in [None, Some(GIB), Some(6 * GIB), Some(64 * GIB)] {
                         let counts = |s: Option<&str>| {
-                            let plan = configured_workers(s, logical, ram, amd, free, None, false);
+                            let plan = configured_workers(s, logical, ram, policy(amd), free, None, false);
                             (plan.steady, plan.initial)
                         };
-                        let (steady, held) = fit_to_free_ram(worker_limits(logical, ram, None, amd), free);
+                        let (steady, held) = fit_to_free_ram(worker_limits(logical, ram, None, policy(amd)), free);
                         assert_eq!(counts(None), (steady, held));
                         for n in 1..=8 {
                             let setting = format!("limit:{n}");
@@ -3789,10 +3856,10 @@ mod tests {
 
     #[test]
     fn launcher_ceiling_is_distinct_from_legacy_worker_overrides() {
-        let plan = configured_workers(Some("limit:1"), 32, Some(64), false, Some(PHYS_PER_WORKER), Some(8), true);
+        let plan = configured_workers(Some("limit:1"), 32, Some(64), WorkerPolicy::Default, Some(PHYS_PER_WORKER), Some(8), true);
         assert_eq!(plan, WorkerPlan { steady: 1, initial: 1, spawn: 1 });
         let counts = |s| {
-            let plan = configured_workers(Some(s), 32, Some(16), true, Some(PHYS_PER_WORKER), None, false);
+            let plan = configured_workers(Some(s), 32, Some(16), WorkerPolicy::Amd, Some(PHYS_PER_WORKER), None, false);
             (plan.steady, plan.initial)
         };
         assert_eq!(counts(" LIMIT:8 "), (2, 2));
@@ -3805,16 +3872,16 @@ mod tests {
 
     #[test]
     fn amd_pipeline_exceptions_are_narrow_and_overridable() {
-        assert_eq!(worker_limits(32, Some(128), None, true), (8, 8));
-        assert_eq!(worker_limits(32, Some(128), None, false), (24, 24));
-        assert_eq!(worker_limits(32, Some(16), None, true), (4, 4));
-        assert_eq!(worker_limits(32, Some(128), Some(12), true), (12, 12));
+        assert_eq!(worker_limits(32, Some(128), None, WorkerPolicy::Amd), (8, 8));
+        assert_eq!(worker_limits(32, Some(128), None, WorkerPolicy::Default), (24, 24));
+        assert_eq!(worker_limits(32, Some(16), None, WorkerPolicy::Amd), (4, 4));
+        assert_eq!(worker_limits(32, Some(128), Some(12), WorkerPolicy::Amd), (12, 12));
     }
 
     #[test]
     fn glass_prepass_defaults_to_known_rdna3_devices() {
         for id in [0x744C, 0x747E, 0x73F0, 0x7480, 0x7483, 0x7499, 0x749F] {
-            assert!(glass_safe_device(id), "{id:#06x}");
+            assert!(is_rdna3_device(id), "{id:#06x}");
             assert!(!larp_shader::emit::rdna2_device(id), "{id:#06x}");
         }
         // Navi 21–24 were previously enabled. The compiler can hang during preparation.
@@ -3828,7 +3895,7 @@ mod tests {
         }
         // Unset, APU, RDNA 1, USB, Instinct, unknown, RX 9070 and RX 9060.
         for id in [0, 0x164E, 0x731F, 0x73A4, 0x7408, 0x74A1, 0x74FF, 0x7550, 0x7590] {
-            assert!(!glass_safe_device(id), "{id:#06x}");
+            assert!(!is_rdna3_device(id), "{id:#06x}");
         }
     }
 
@@ -4493,6 +4560,31 @@ mod tests {
     }
 
     #[test]
+    fn automatic_pipeline_workers_use_topology_without_an_override() {
+        let limits = |amd, device, cores| {
+            worker_limits(24, Some(63), None, automatic_workers(amd, device, cores))
+        };
+        assert_eq!(limits(true, 0x747E, Some(12)), (18, 18));
+        assert_eq!(limits(true, 0x747E, None), (8, 8));
+        assert_eq!(limits(true, 0, Some(12)), (8, 8));
+        assert_eq!(limits(false, 0, Some(12)), (18, 18));
+        assert_eq!(limits(false, 0, None), (16, 16));
+    }
+
+    #[test]
+    fn balanced_workers_respect_cpu_and_memory_limits() {
+        let limits = |cpu, cores, ram| worker_limits(cpu, Some(ram), None, WorkerPolicy::Balanced(cores));
+        assert_eq!(limits(1, 1, 63), (1, 1));
+        assert_eq!(limits(12, 12, 63), (12, 12));
+        assert_eq!(limits(24, 12, 63), (18, 18));
+        assert_eq!(limits(24, 16, 63), (20, 20));
+        assert_eq!(limits(24, 12, 31), (8, 8));
+        assert_eq!(limits(64, 32, 127), (24, 24));
+        let plan = worker_plan(24, Some(63), None, WorkerPolicy::Balanced(12), Some(6 * GIB), Some(3), true);
+        assert_eq!(plan, WorkerPlan { steady: 3, initial: 4, spawn: 18 });
+    }
+
+    #[test]
     fn worker_counts_fit_the_free_ram_at_the_start() {
         // Plenty free (or not known): as by CPU and installed RAM.
         assert_eq!(fit_to_free_ram((8, 8), None), (8, 8));
@@ -4518,7 +4610,7 @@ mod tests {
     #[test]
     fn startup_recovery_respects_overrides_and_fitted_retirement() {
         let plan = |asked, in_world, recover| {
-            worker_plan(12, Some(31), asked, false, Some(5 * GIB), in_world, recover)
+            worker_plan(12, Some(31), asked, WorkerPolicy::Default, Some(5 * GIB), in_world, recover)
         };
         assert_eq!(plan(None, None, false), WorkerPlan { steady: 3, initial: 3, spawn: 3 });
         assert_eq!(plan(None, None, true), WorkerPlan { steady: 3, initial: 3, spawn: 8 });
@@ -4531,7 +4623,7 @@ mod tests {
             assert!(!leaves(i, limited.steady, true));
             assert_eq!(leaves(i, limited.steady, false), i >= 2);
         }
-        let amd = worker_plan(32, Some(128), None, true, Some(6 * GIB), None, true);
+        let amd = worker_plan(32, Some(128), None, WorkerPolicy::Amd, Some(6 * GIB), None, true);
         assert_eq!(amd, WorkerPlan { steady: 4, initial: 4, spawn: 8 });
     }
 
@@ -4763,8 +4855,8 @@ mod tests {
             assert_eq!(tuned, (n / 3).clamp(2, 3));
         }
         // General work still fits the manual and free-memory pool limits.
-        let manual = worker_limits(12, Some(16), Some(1), true);
-        let automatic = worker_limits(12, Some(16), None, true);
+        let manual = worker_limits(12, Some(16), Some(1), WorkerPolicy::Amd);
+        let automatic = worker_limits(12, Some(16), None, WorkerPolicy::Amd);
         let limited = fit_to_free_ram(automatic, Some(PHYS_PER_WORKER));
         for ((steady, held), expected) in [(manual, 1), (limited, 2)] {
             let cap = gameplay_cap(12, None, |_| true);
