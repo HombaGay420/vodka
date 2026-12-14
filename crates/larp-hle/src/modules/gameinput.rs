@@ -314,6 +314,53 @@ fn feedback_follows_input_switches_and_slider_changes() {
     assert_eq!(sim.input(Pad), Some(10));
 }
 
+#[test]
+fn note_input_and_slider_changes_reach_the_feedback_gate() {
+    use LastInput::{KeyboardMouse as Kbm, Pad, PlayStationPad as Ps};
+
+    // The real entry points share process-wide state (last input, saved
+    // strength, feedback generation), so run in a child process like
+    // haptics::tests::title_slider_mutes_all_feedback_and_discards_pending_data.
+    // This fixture opens no hardware devices.
+    const CHILD: &str = "LARP_TEST_FEEDBACK_WIRING";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let enabled = || Feedback::current().enabled();
+    set_feedback_strength(7);
+    assert!(enabled(), "slider 7 before any input");
+    // Fails if note_input stops applying the muted level.
+    note_input(Kbm);
+    assert!(!enabled(), "keyboard mutes");
+    // A slider change while muted is kept but not applied.
+    set_feedback_strength(9);
+    assert!(!enabled(), "slider change while muted");
+    note_input(Ps);
+    assert!(enabled(), "pad restores the saved strength");
+    // Fails if set_feedback_strength stops applying the title's slider.
+    set_feedback_strength(0);
+    assert!(!enabled(), "slider 0 mutes on a pad");
+    note_input(Kbm);
+    note_input(Pad);
+    assert!(!enabled(), "zero survives a keyboard round trip");
+    set_feedback_strength(11);
+    assert!(!enabled(), "out-of-range slider is ignored");
+    set_feedback_strength(5);
+    assert!(enabled(), "slider 5 on a pad");
+}
+
 /// The kind of device the player used last; `None` until any input is seen.
 pub fn last_input() -> Option<LastInput> {
     LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
