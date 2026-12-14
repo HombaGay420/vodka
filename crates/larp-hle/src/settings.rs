@@ -1054,16 +1054,28 @@ fn listed_within(w: u32, h: u32) -> (u32, u32) {
 /// # Safety
 /// `block` must be the title's settings block, writable.
 unsafe fn ui_layout(block: *mut u8, first: bool) {
+    let mut guard = RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the caller supplies the writable settings block.
+    unsafe { ui_layout_for(block, first, &mut guard, ON_OUTPUT.get().map(Box::as_ref)) };
+}
+
+/// # Safety
+/// Same writable settings block as `ui_layout`.
+unsafe fn ui_layout_for(
+    block: *mut u8,
+    first: bool,
+    guard: &mut RunOutput,
+    on_output: Option<&(dyn Fn(u32, u32) -> bool + Send + Sync)>,
+) {
     let Some((width_at, height_at)) = SETTINGS.iter().find_map(|d| match d.target {
         Target::OutputSize { width_at, height_at } => Some((width_at, height_at)),
         _ => None,
     }) else {
         return;
     };
-    let mut guard = RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: inside the block (the table), by the caller.
     unsafe {
-        settle_output(block, (width_at, height_at), first, &mut guard, any_size);
+        settle_output(block, (width_at, height_at), first, guard, any_size);
         let run = guard.size;
         if first {
             println!(
@@ -1074,11 +1086,11 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
                 read(block, 0x63C, Kind::U32),
                 read(block, 0x640, Kind::U32)
             );
-            if let Some(f) = ON_OUTPUT.get() {
+            if let Some(f) = on_output {
                 guard.scaled_ui = f(run.0, run.1);
             }
         }
-        apply_ui_plane(block, &guard);
+        apply_ui_plane(block, guard);
     }
 }
 
@@ -1392,17 +1404,29 @@ mod tests {
     fn a_budgeted_scaled_hud_keeps_its_plane_across_4k_settings_applies() {
         let mut block = vec![0u8; BLOCK_SIZE];
         let b = block.as_mut_ptr();
-        let mut run = RunOutput { size: (3840, 2160), ..Default::default() };
+        let mut run = RunOutput::default();
+        let (w, h) = SETTINGS.iter().find_map(|d| match d.target {
+            Target::OutputSize { width_at, height_at } => Some((width_at, height_at)),
+            _ => None,
+        }).unwrap();
         // SAFETY: b points to the writable test block throughout.
         unsafe {
-            for scaled in [false, true, true, false] {
-                run.scaled_ui = scaled;
-                write(b, 0x638, Kind::Bool, if scaled { 0.0 } else { 1.0 });
-                apply_ui_plane(b, &run);
-                assert_eq!(read(b, 0x638, Kind::Bool), if scaled { 1.0 } else { 0.0 });
-                if scaled {
-                    assert_eq!(read(b, 0x63C, Kind::U32), 3840.0);
-                    assert_eq!(read(b, 0x640, Kind::U32), 2160.0);
+            write(b, w, Kind::U32, 3840.0);
+            write(b, h, Kind::U32, 2160.0);
+            for scaled in [false, true, false] {
+                let budget = |width, height| {
+                    assert_eq!((width, height), (3840, 2160));
+                    scaled
+                };
+                for first in [true, false] {
+                    let later = |_, _| -> bool { panic!("the UI budget must be settled only once") };
+                    write(b, 0x638, Kind::Bool, if scaled { 0.0 } else { 1.0 });
+                    ui_layout_for(b, first, &mut run, Some(if first { &budget } else { &later }));
+                    assert_eq!(read(b, 0x638, Kind::Bool), if scaled { 1.0 } else { 0.0 });
+                    if scaled {
+                        assert_eq!(read(b, 0x63C, Kind::U32), 3840.0);
+                        assert_eq!(read(b, 0x640, Kind::U32), 2160.0);
+                    }
                 }
             }
             run.size = (1920, 1080);
