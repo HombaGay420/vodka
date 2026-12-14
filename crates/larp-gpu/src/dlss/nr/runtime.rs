@@ -139,9 +139,24 @@ fn open_component(path: &Path, directory: bool) -> Result<Option<File>, &'static
     let file = match options.open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(UNVERIFIED),
+        Err(e) => {
+            // The OS error code alone (for example a sharing violation from
+            // another process) makes this report actionable without a path.
+            tracing::warn!(
+                code = e.raw_os_error(),
+                directory,
+                "DLSS neural rendering: cannot open a checked location"
+            );
+            return Err(UNVERIFIED);
+        }
     };
-    let metadata = file.metadata().map_err(|_| UNVERIFIED)?;
+    let metadata = file.metadata().map_err(|e| {
+        tracing::warn!(
+            code = e.raw_os_error(),
+            "DLSS neural rendering: cannot read checked attributes"
+        );
+        UNVERIFIED
+    })?;
     check_component(metadata.file_attributes(), metadata.is_dir(), directory)?;
     Ok(Some(file))
 }
@@ -163,6 +178,10 @@ fn resolved_path(file: &File) -> Result<PathBuf, &'static str> {
         )
     } as usize;
     if n == 0 || n >= path.len() {
+        tracing::warn!(
+            code = std::io::Error::last_os_error().raw_os_error(),
+            "DLSS neural rendering: cannot resolve a checked file"
+        );
         return Err(UNVERIFIED);
     }
     Ok(std::ffi::OsString::from_wide(&path[..n]).into())
@@ -189,7 +208,45 @@ fn file_id(file: &File) -> Result<[u64; 3], &'static str> {
             size_of_val(&id) as u32,
         )
     };
-    (ok != 0).then_some(id).ok_or(UNVERIFIED)
+    if ok != 0 {
+        return Ok(id);
+    }
+    let id_info = std::io::Error::last_os_error().raw_os_error();
+    // FAT32 and exFAT volumes, common on external game drives, do not
+    // implement FileIdInfo. Fall back to the volume serial and the 64-bit
+    // file index, which identify a file there for as long as it is open.
+    #[repr(C)]
+    struct ByHandle {
+        attributes: u32,
+        created: [u32; 2],
+        accessed: [u32; 2],
+        written: [u32; 2],
+        volume: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(file: RawHandle, info: *mut ByHandle) -> i32;
+    }
+    // SAFETY: plain-data BY_HANDLE_FILE_INFORMATION; zero is a valid value.
+    let mut info: ByHandle = unsafe { std::mem::zeroed() };
+    // SAFETY: live handle and a writable structure of the documented layout.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0 {
+        let index = (u64::from(info.index_high) << 32) | u64::from(info.index_low);
+        // Every copy compared here lives on the same volume as its recheck,
+        // so both sides always take the same branch.
+        return Ok([u64::from(info.volume), index, u64::MAX]);
+    }
+    tracing::warn!(
+        id_info,
+        code = std::io::Error::last_os_error().raw_os_error(),
+        "DLSS neural rendering: cannot identify a checked file"
+    );
+    Err(UNVERIFIED)
 }
 
 fn same_location(path: &Path, resolved: &Path) -> bool {
@@ -262,7 +319,10 @@ fn compatibility(program: &Path) -> Result<Compatibility, &'static str> {
     let dir = program.join("dlss-nr-compat");
     let copy = local_copy(&dir)?.ok_or(MISSING)?;
     // Hash the pinned file itself. Never reopen by name to read the bytes.
-    let hash = digest::sha256(&copy.model).ok_or(UNVERIFIED)?;
+    let hash = digest::sha256(&copy.model).ok_or_else(|| {
+        tracing::warn!("DLSS neural rendering: cannot hash the openNR runtime");
+        UNVERIFIED
+    })?;
     if !digest::allowed(&hash) {
         return Err(BAD_HASH);
     }
