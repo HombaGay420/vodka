@@ -1564,15 +1564,16 @@ fn prior_quads() -> &'static HashSet<String> {
 
 // Extend the opt-in cut predictor. Listed and newly created pipelines
 // share the same admission limits and memory checks.
+fn mesh_pair_hash(s: &str) -> Option<u64> {
+    (s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| u64::from_str_radix(s, 16).ok())?
+}
+
 fn mesh_pairs(raw: &str) -> HashSet<(u64, u64)> {
-    fn hash(s: &str) -> Option<u64> {
-        (s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .then(|| u64::from_str_radix(s, 16).ok())?
-    }
     raw.split(',')
         .filter_map(|pair| {
             let (mesh, pixel) = pair.trim().split_once(':')?;
-            Some((hash(mesh)?, hash(pixel)?))
+            Some((mesh_pair_hash(mesh)?, mesh_pair_hash(pixel)?))
         })
         .collect()
 }
@@ -1581,7 +1582,7 @@ fn extra_mesh_pair(pairs: &HashSet<(u64, u64)>, first: (&str, &str), pixel: &str
     if pairs.is_empty() || first.0 != "mesh" {
         return false;
     }
-    let (Ok(mesh), Ok(ps)) = (u64::from_str_radix(first.1, 16), u64::from_str_radix(pixel, 16)) else {
+    let (Some(mesh), Some(ps)) = (mesh_pair_hash(first.1), mesh_pair_hash(pixel)) else {
         return false;
     };
     pairs.contains(&(mesh, ps))
@@ -4387,6 +4388,7 @@ mod tests {
         assert!(!extra_mesh_pair(&pairs, ("mesh", mesh), mesh));
         assert!(!extra_mesh_pair(&pairs, ("mesh", pixel), mesh));
         assert!(!extra_mesh_pair(&pairs, ("vertex", mesh), pixel));
+        assert!(!extra_mesh_pair(&mesh_pairs("0000000000000001:0000000000000002"), ("mesh", "1"), "2"));
         assert!(mesh_pairs("").is_empty());
         assert!(mesh_pairs("0000000000000001:2").is_empty());
     }
