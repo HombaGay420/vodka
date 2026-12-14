@@ -2273,17 +2273,17 @@ fn progress_panel(made: u64, of: u64, pressure: Option<Pressure>) -> crate::over
             },
         ],
     };
-    if let Some(Pressure { resource, slots }) = pressure {
+    if let Some(Pressure { resource, slots, free_mib }) = pressure {
         let resource = match resource {
-            super::MemoryLimit::Commit => "Windows commit",
-            super::MemoryLimit::Ram => "available RAM",
+            super::MemoryLimit::Commit => "Commit",
+            super::MemoryLimit::Ram => "RAM",
         };
         let workers = if slots == 1 { "worker" } else { "workers" };
         panel.rows.push(Row {
             band: Band::Plain,
             spans: vec![Span {
                 column: 0,
-                text: format!("Low {resource} - up to {slots} {workers}"),
+                text: format!("{resource} free: {free_mib} MiB - up to {slots} {workers}"),
                 tone: Tone::Value,
             }],
         });
@@ -2381,6 +2381,7 @@ struct Queue {
     reserves_retired: bool,
     // Tighter resource at the last worker admission check (#1195).
     tighter: super::MemoryLimit,
+    free_mib: u64,
     // One shared grace interval for previously drawn graphics. An expired
     // deadline stays expired even if more jobs or workers arrive.
     preload_deadline: Option<Instant>,
@@ -2400,6 +2401,7 @@ impl Queue {
             recovery: None,
             reserves_retired: false,
             tighter: super::MemoryLimit::Ram,
+            free_mib: 0,
             preload_deadline: None,
         }
     }
@@ -2446,6 +2448,7 @@ impl Queue {
         let slots = self.bulk_limit.slots(workers);
         (slots < workers && self.has_jobs()).then_some(Pressure {
             resource: self.tighter,
+            free_mib: self.free_mib,
             slots,
         })
     }
@@ -2459,6 +2462,7 @@ impl Queue {
         let available = sample();
         if let Some(sample) = available {
             self.tighter = super::MemoryLimit::tighter(sample);
+            self.free_mib = sample.0.min(sample.1) >> 20;
         }
         let headroom = available.map(|(commit, phys)| commit.min(phys));
         let next = self.bulk_limit.update(headroom);
@@ -3076,6 +3080,7 @@ impl StartupRecovery {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Pressure {
+    free_mib: u64,
     resource: super::MemoryLimit,
     slots: usize,
 }
@@ -4292,10 +4297,11 @@ mod tests {
         let p = Arc::new(Pending::new(Vec::new(), None));
         assert_eq!(queue.push(&p, QUEUED), Some(true));
         for (commit, phys, message) in [
-            (1917, 6527, "Low Windows commit - up to 2 workers"),
-            (6527, 1917, "Low available RAM - up to 2 workers"),
-            (6527, 900, "Low available RAM - up to 1 worker"),
-            (6527, 2500, "Low available RAM - up to 2 workers"),
+            (1917, 6527, "Commit free: 1917 MiB - up to 2 workers"),
+            (6527, 1917, "RAM free: 1917 MiB - up to 2 workers"),
+            (6527, 1800, "RAM free: 1800 MiB - up to 2 workers"),
+            (6527, 900, "RAM free: 900 MiB - up to 1 worker"),
+            (6527, 2500, "RAM free: 2500 MiB - up to 2 workers"),
         ] {
             assert!(queue.pause_for_memory(2, || Some((commit << 20, phys << 20))));
             let panel = progress_panel(17, 42, queue.pressure(8));
