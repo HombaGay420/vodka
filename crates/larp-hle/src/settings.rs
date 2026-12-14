@@ -64,6 +64,11 @@ struct Opt {
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
+        // Zero means unpaced host waits. Never set the simulation timer to zero.
+        self.selected_value().filter(|&v| self.def.key != "frame_rate" || v != 0.0)
+    }
+
+    fn selected_value(&self) -> Option<f64> {
         self.env
             .as_ref()
             .map(|e| e.1)
@@ -198,6 +203,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .parse::<f64>()
             .ok()
             .filter(|v| (0.33..=1.0).contains(v)),
+        Target::Field { .. } if s.key == "frame_rate" && text.trim().eq_ignore_ascii_case("unlimited") => Some(0.0),
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -454,7 +460,7 @@ pub fn load(path: PathBuf) {
     for o in &opts {
         ours(o.def.target, o.written());
         if o.def.key == "frame_rate" {
-            larp_gpu::frame::configure_fps(o.written().map(|v| v.round() as u32));
+            larp_gpu::frame::configure_fps(o.selected_value().map(|v| v.round() as u32));
         }
     }
     install(path, file, opts);
@@ -1160,7 +1166,7 @@ pub unsafe fn asking(manager: usize) {
         };
         o.running = pick;
         if o.def.key == "frame_rate" {
-            live_frame_rate = Some((o.written(), o.title));
+            live_frame_rate = Some((o.selected_value(), o.title));
         }
         if o.def.target == Target::DrawScale {
             recalc_draw_scale = true;
@@ -1169,7 +1175,7 @@ pub unsafe fn asking(manager: usize) {
                 pick.map_or("default", |i| o.def.choices[i].text)
             ));
         } else if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            && let Some(v) = o.written().or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
@@ -1246,6 +1252,10 @@ mod tests {
         assert_eq!(rate.written(), Some(40.0));
         rate.env = None;
         rate.title = Some(40.0);
+        rate.running = parse(rate.def, "unlimited").unwrap();
+        assert_eq!(rate.selected_value(), Some(0.0));
+        assert_eq!(rate.written(), None);
+        assert_eq!(rate.written().or(rate.title), Some(40.0));
         rate.running = parse(rate.def, "default").unwrap();
         assert_eq!(rate.written(), None);
         assert_eq!(rate.title, Some(40.0));
