@@ -2200,9 +2200,17 @@ fn dropped_mips_share_only_matching_retirement_points() {
             .map(|entry| entry.2).sum();
         assert_eq!(pending, expected);
     }
+    assert_eq!(store.pending_bytes(), 65584);
+    store.note_drop(8, 11, u64::MAX);
+    assert_eq!(store.going.len(), 4);
+    assert_eq!(store.pending_bytes(), u64::MAX);
 }
 
 impl Store {
+    fn pending_bytes(&self) -> u64 {
+        self.going.iter().fold(0u64, |sum, entry| sum.saturating_add(entry.2))
+    }
+
     // trim only needs the total bytes for each retirement point.
     fn note_drop(&mut self, started: u64, frame: u64, bytes: u64) {
         if let Some((last, at, total)) = self.going.back_mut()
@@ -2312,16 +2320,16 @@ impl Store {
         };
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
+        let going = self.pending_bytes();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
+        let mut free = heaps.saturating_sub(taken).saturating_add(going);
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+            free = free.saturating_add(bytes);
         }
     }
 
