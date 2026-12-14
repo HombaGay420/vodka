@@ -3,6 +3,10 @@
 <#
 .SYNOPSIS
 Runs the local runtime and launcher checks without packaging or launching the game.
+.DESCRIPTION
+Runtime and Full check v0.7.2 cache compatibility after the CLI build. Source
+checks always run. Use the release DXC for the 182-file shader comparison.
+VODKA_SHADER_REPLACE_DIR selects a staged package instead of the default paths.
 .PARAMETER Scope
 Runtime runs the library, CLI and integration tests. Launcher builds the UI and tests
 the Tauri workspace. Full (the default) runs both.
@@ -43,8 +47,29 @@ try {
             'test', '--locked', '--tests', '--no-fail-fast', '-p', 'larp',
             '-p', 'larp-core', '-p', 'larp-loader', '-p', 'larp-pipeline', '-p', 'larp-formats',
             '-p', 'larp-deflate', '-p', 'larp-opus',
-            '-p', 'larp-gpu', '-p', 'larp-shader', '-p', 'larp-hle', '-p', 'larp-game', '-p', 'larp-ultrawide'
+            '-p', 'larp-gpu', '-p', 'larp-shader', '-p', 'larp-hle', '-p', 'larp-game', '-p', 'larp-ultrawide',
+            '--', '--skip', 'shipped_replacements'
         )
+
+        # The CLI build normally populates target/shader-replace. Skip only
+        # absent outputs, never a partial tree or an explicit package path.
+        $compat = @('test', '--locked', '-p', 'larp-gpu', '--test', 'v072_cache_compat')
+        if ($env:VODKA_SHADER_REPLACE_DIR -or (Test-Path -LiteralPath 'target\shader-replace')) {
+            Invoke-Check $cargo ($compat + @('--', '--exact', 'shipped_replacements'))
+        } else {
+            Write-Host 'No target/shader-replace directory. Skipping build tree hashes.'
+        }
+
+        # Packages exclude retired shaders, so check the staged tree strictly.
+        $staged = Join-Path $repo 'dist\vodka-win64\shader-replace'
+        if (-not $env:VODKA_SHADER_REPLACE_DIR -and (Test-Path -LiteralPath $staged)) {
+            try {
+                $env:VODKA_SHADER_REPLACE_DIR = $staged
+                Invoke-Check $cargo ($compat + @('--', '--exact', 'shipped_replacements'))
+            } finally {
+                $env:VODKA_SHADER_REPLACE_DIR = $null
+            }
+        }
     }
 
     if ($Scope -ne 'Runtime') {
