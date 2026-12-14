@@ -704,86 +704,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "isolated D3D12 process with LARP_UPLOADED_SLAB_REUSE=1"]
-    fn streamed_objects_reuse_one_heap_only_after_the_last_resource_reference() {
-        crate::host::offline_host().expect("D3D12 hardware adapter");
-        let allocate = |size| crate::ownedslab::recycled_object(size).expect("reusable object");
-        let size = heap_size_of(Kind::CardObjects);
-        let space = || {
-            let pools = pools();
-            let mut heaps = pools[Kind::CardObjects as usize].heaps.iter().flatten();
-            let heap = heaps.next().expect("one object heap");
-            assert!(heaps.next().is_none(), "streaming grew a second heap");
-            (heap.free_bytes, heap.free.len())
-        };
-        assert!(crate::ownedslab::recycled_object(0).is_none());
-        assert!(crate::ownedslab::recycled_object((1 << 20) + STEP).is_none());
-        let first = allocate(STEP);
-        let held = first.clone();
-        drop(first);
-        assert_eq!(space(), (size - STEP, 1));
-        for _ in 0..8 {
-            // Keep the first buffer alive across eight complete turnovers.
-            let objects: Vec<_> = (1..size / STEP).map(|_| allocate(STEP)).collect();
-            assert_eq!(space(), (0, 0));
-            let odd: Vec<_> = objects.into_iter().skip(1).step_by(2).collect();
-            assert_eq!(space().1, odd.len() + 1);
-            drop(odd);
-            assert_eq!(space(), (size - STEP, 1));
-            drop(allocate(1 << 20));
-        }
-        assert_eq!(recycled_object_space(), Some((STEP, size)));
-        drop(held);
-        assert_eq!(space(), (size, 1));
-        assert_eq!(recycled_object_space(), Some((0, size)));
-    }
-
-    #[test]
-    #[ignore = "isolated D3D12 process with LARP_UPLOADED_SLAB_REUSE=1"]
-    fn reused_object_round_trips_new_bytes_after_completed_submissions() {
-        use crate::hostmem::Pool;
-        let host = crate::host::offline_host().expect("D3D12 hardware adapter");
-        let mut previous = None;
-        for value in [0x55u8, 0xaa, 0x31] {
-            let buffer = crate::ownedslab::recycled_object(STEP).expect("reusable object");
-            // SAFETY: the live placed buffer owns this address.
-            let address = unsafe { buffer.GetGPUVirtualAddress() };
-            if let Some(old) = previous {
-                assert_eq!(address, old);
-            }
-            previous = Some(address);
-            let (src, data) = host.upload_buffer(Pool::Upload, STEP).unwrap();
-            let back = host.read_back_buffer(Pool::ReadBack, STEP).unwrap();
-            let write = host.new_list().unwrap();
-            // SAFETY: each buffer covers STEP bytes. Keep all references
-            // until execute waits for the corresponding list to complete.
-            unsafe {
-                data.cast::<u8>().write_bytes(value, STEP as usize);
-                write.list.CopyBufferRegion(&buffer, 0, &src, 0, STEP);
-            }
-            write.note_gpu_work();
-            write.close();
-            host.execute(&[&write]);
-            write.release();
-            let read = host.new_list().unwrap();
-            // SAFETY: the write has completed and the buffer has decayed to COMMON.
-            unsafe { read.list.CopyBufferRegion(&back, 0, &buffer, 0, STEP) };
-            read.note_gpu_work();
-            read.close();
-            host.execute(&[&read]);
-            read.release();
-            // SAFETY: the readback has completed and the slice is used before unmapping.
-            unsafe {
-                let mut mapped = std::ptr::null_mut();
-                back.Map(0, None, Some(&mut mapped)).unwrap();
-                let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), STEP as usize);
-                assert!(bytes.iter().all(|&b| b == value));
-                back.Unmap(0, Some(&D3D12_RANGE::default()));
-            }
-        }
-    }
-
-    #[test]
     fn heap_names_distinguish_kinds_and_reused_slots() {
         let mut generations = std::collections::HashSet::new();
         for (kind, label, size) in [
@@ -947,6 +867,86 @@ mod tests {
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Geometry, 4 << 20), Kind::Card);
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 8 << 20), Kind::Card);
         assert_eq!(fixed_kind(Kind::Upload, crate::hostmem::Pool::RayTracing, 1 << 20), Kind::Upload);
+    }
+
+    #[test]
+    #[ignore = "isolated D3D12 process with LARP_UPLOADED_SLAB_REUSE=1"]
+    fn streamed_objects_reuse_one_heap_only_after_the_last_resource_reference() {
+        crate::host::offline_host().expect("D3D12 hardware adapter");
+        let allocate = |size| crate::ownedslab::recycled_object(size).expect("reusable object");
+        let size = heap_size_of(Kind::CardObjects);
+        let space = || {
+            let pools = pools();
+            let mut heaps = pools[Kind::CardObjects as usize].heaps.iter().flatten();
+            let heap = heaps.next().expect("one object heap");
+            assert!(heaps.next().is_none(), "streaming grew a second heap");
+            (heap.free_bytes, heap.free.len())
+        };
+        assert!(crate::ownedslab::recycled_object(0).is_none());
+        assert!(crate::ownedslab::recycled_object((1 << 20) + STEP).is_none());
+        let first = allocate(STEP);
+        let held = first.clone();
+        drop(first);
+        assert_eq!(space(), (size - STEP, 1));
+        for _ in 0..8 {
+            // Keep the first buffer alive across eight complete turnovers.
+            let objects: Vec<_> = (1..size / STEP).map(|_| allocate(STEP)).collect();
+            assert_eq!(space(), (0, 0));
+            let odd: Vec<_> = objects.into_iter().skip(1).step_by(2).collect();
+            assert_eq!(space().1, odd.len() + 1);
+            drop(odd);
+            assert_eq!(space(), (size - STEP, 1));
+            drop(allocate(1 << 20));
+        }
+        assert_eq!(recycled_object_space(), Some((STEP, size)));
+        drop(held);
+        assert_eq!(space(), (size, 1));
+        assert_eq!(recycled_object_space(), Some((0, size)));
+    }
+
+    #[test]
+    #[ignore = "isolated D3D12 process with LARP_UPLOADED_SLAB_REUSE=1"]
+    fn reused_object_round_trips_new_bytes_after_completed_submissions() {
+        use crate::hostmem::Pool;
+        let host = crate::host::offline_host().expect("D3D12 hardware adapter");
+        let mut previous = None;
+        for value in [0x55u8, 0xaa, 0x31] {
+            let buffer = crate::ownedslab::recycled_object(STEP).expect("reusable object");
+            // SAFETY: the live placed buffer owns this address.
+            let address = unsafe { buffer.GetGPUVirtualAddress() };
+            if let Some(old) = previous {
+                assert_eq!(address, old);
+            }
+            previous = Some(address);
+            let (src, data) = host.upload_buffer(Pool::Upload, STEP).unwrap();
+            let back = host.read_back_buffer(Pool::ReadBack, STEP).unwrap();
+            let write = host.new_list().unwrap();
+            // SAFETY: each buffer covers STEP bytes. Keep all references
+            // until execute waits for the corresponding list to complete.
+            unsafe {
+                data.cast::<u8>().write_bytes(value, STEP as usize);
+                write.list.CopyBufferRegion(&buffer, 0, &src, 0, STEP);
+            }
+            write.note_gpu_work();
+            write.close();
+            host.execute(&[&write]);
+            write.release();
+            let read = host.new_list().unwrap();
+            // SAFETY: the write has completed and the buffer has decayed to COMMON.
+            unsafe { read.list.CopyBufferRegion(&back, 0, &buffer, 0, STEP) };
+            read.note_gpu_work();
+            read.close();
+            host.execute(&[&read]);
+            read.release();
+            // SAFETY: the readback has completed and the slice is used before unmapping.
+            unsafe {
+                let mut mapped = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut mapped)).unwrap();
+                let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), STEP as usize);
+                assert!(bytes.iter().all(|&b| b == value));
+                back.Unmap(0, Some(&D3D12_RANGE::default()));
+            }
+        }
     }
 
     #[test]
