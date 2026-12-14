@@ -68,6 +68,15 @@ impl Opt {
         self.selected_value().filter(|&v| self.def.key != "frame_rate" || v != 0.0)
     }
 
+    // Only the frame clock needs the effective override and unlimited handling.
+    fn live_block_value(&self) -> Option<f64> {
+        if self.def.key == "frame_rate" {
+            self.written().or(self.title)
+        } else {
+            self.running.map(|i| self.def.choices[i].value).or(self.title)
+        }
+    }
+
     fn selected_value(&self) -> Option<f64> {
         self.env
             .as_ref()
@@ -1175,7 +1184,7 @@ pub unsafe fn asking(manager: usize) {
                 pick.map_or("default", |i| o.def.choices[i].text)
             ));
         } else if o.def.target.in_block()
-            && let Some(v) = o.written().or(o.title)
+            && let Some(v) = o.live_block_value()
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
@@ -1255,10 +1264,20 @@ mod tests {
         rate.running = parse(rate.def, "unlimited").unwrap();
         assert_eq!(rate.selected_value(), Some(0.0));
         assert_eq!(rate.written(), None);
-        assert_eq!(rate.written().or(rate.title), Some(40.0));
+        assert_eq!(rate.live_block_value(), Some(40.0));
         rate.running = parse(rate.def, "default").unwrap();
         assert_eq!(rate.written(), None);
         assert_eq!(rate.title, Some(40.0));
+
+        let other = opts.iter_mut().find(|o| o.def.key != "frame_rate"
+            && o.def.target.in_block() && !o.def.choices.is_empty()).unwrap();
+        let picked = other.def.choices[0].value;
+        other.env = Some(("override".to_owned(), picked + 1.0));
+        other.running = Some(0);
+        assert_eq!(other.live_block_value(), Some(picked));
+        other.running = None;
+        other.title = Some(picked + 2.0);
+        assert_eq!(other.live_block_value(), other.title);
     }
 
     #[test]
