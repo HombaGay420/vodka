@@ -315,15 +315,17 @@ mod tests {
         // Both options are read once per process. Isolate them from concurrent tests.
         const CHILD: &str = "LARP_TEST_CONSOLE_ADJUSTMENT";
         if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "mip_bias::tests::console_adjustment_combines_filtering_and_bias_once"])
-                .env(CHILD, "1")
-                .env("LARP_ANISOTROPY", "16")
-                .env(SWITCH, "0.5")
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{output:?}");
-            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "{output:?}");
+            for bias in ["off", "0.5", "auto", "auto-soft"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "mip_bias::tests::console_adjustment_combines_filtering_and_bias_once"])
+                    .env(CHILD, "1")
+                    .env("LARP_ANISOTROPY", "16")
+                    .env(SWITCH, bias)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "{output:?}");
+            }
             return;
         }
         let mut words = [0; 27];
@@ -333,28 +335,21 @@ mod tests {
         words[11] = (-0.25f32).to_bits();
         words[12] = (-1.5f32).to_bits();
         words[16] = 1;
+        set_scale(Some(0.5));
+        let expected = match std::env::var(SWITCH).unwrap().as_str() {
+            "off" => -1.75,
+            "0.5" => -1.25,
+            "auto" => -3.75,
+            "auto-soft" => -2.75,
+            _ => unreachable!(),
+        };
         let adjusted = adjust_console(&words);
         assert_eq!(adjusted.MaxAnisotropy, 16);
-        assert_eq!(adjusted.MipLODBias, -1.25);
+        assert_eq!(adjusted.MipLODBias, expected);
         words[16] = 4;
         let comparison = adjust_console(&words);
         assert_eq!(comparison.MaxAnisotropy, crate::sampler::console(&words).MaxAnisotropy);
         assert_eq!(comparison.MipLODBias, -1.75);
-    }
-
-    #[test]
-    fn secondary_bias_stacks_with_one_host_offset_and_survives_exclusions() {
-        let sampler = |compare| desc(|w| {
-            w[11] = (-0.25f32).to_bits();
-            w[12] = (-1.5f32).to_bits();
-            w[16] = compare;
-        });
-        for (mode, expected) in [(Mode::Off, -1.75), (Mode::Offset(0.5), -1.25), (Mode::Auto, -3.75)] {
-            let extra = offset(mode, Some(0.5));
-            assert_eq!(apply(sampler(1), extra).0.MipLODBias, expected);
-            let (kept, why) = apply(sampler(4), extra);
-            assert_eq!((kept.MipLODBias, why), (-1.75, Verdict::Comparison));
-        }
     }
 
     #[test]
