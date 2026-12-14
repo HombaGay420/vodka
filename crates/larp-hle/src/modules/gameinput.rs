@@ -39,7 +39,6 @@ pub mod playstation;
 mod ps5_trigger;
 mod taps;
 mod touchpad;
-pub(crate) use feedback::set_feedback_strength;
 use feedback::{Feedback, Motors};
 pub(crate) use mnk::aim_settings;
 
@@ -224,8 +223,40 @@ pub fn shutdown() {
     }
 }
 
+// Feedback starts enabled. Keep the title's last valid strength separate
+// from the temporary keyboard mute, and serialize both kinds of change.
+static FEEDBACK_STRENGTH: Mutex<u32> = Mutex::new(10);
+
+fn effective_feedback(strength: u32, input: Option<LastInput>) -> u32 {
+    if input == Some(LastInput::KeyboardMouse) { 0 } else { strength }
+}
+
+pub(crate) fn set_feedback_strength(strength: u32) {
+    if strength > 10 {
+        return;
+    }
+    let mut saved = lock(&FEEDBACK_STRENGTH);
+    *saved = strength;
+    feedback::set_feedback_strength(effective_feedback(strength, last_input()));
+}
+
 pub(crate) fn note_input(input: LastInput) {
+    if last_input() == Some(input) {
+        return;
+    }
+    let saved = lock(&FEEDBACK_STRENGTH);
     LAST_INPUT.store(input.code(), Ordering::Relaxed);
+    feedback::set_feedback_strength(effective_feedback(*saved, Some(input)));
+}
+
+#[test]
+fn keyboard_mutes_feedback_without_overriding_the_title_slider() {
+    for strength in 0..=10 {
+        assert_eq!(effective_feedback(strength, Some(LastInput::KeyboardMouse)), 0);
+        for source in [None, Some(LastInput::Pad), Some(LastInput::PlayStationPad)] {
+            assert_eq!(effective_feedback(strength, source), strength);
+        }
+    }
 }
 
 /// The kind of device the player used last; `None` until any input is seen.
