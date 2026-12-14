@@ -920,7 +920,7 @@ struct TranslatorPolicy {
 
 fn policy_for(asked: Option<&str>) -> TranslatorPolicy {
     match asked.map(str::trim) {
-        Some("0" | "normal" | "off" | "NORMAL" | "OFF") => {
+        Some(value) if value == "0" || value.eq_ignore_ascii_case("normal") || value.eq_ignore_ascii_case("off") => {
             TranslatorPolicy { boost: false, disable_throttling: false }
         }
         Some(s) if s.eq_ignore_ascii_case("normal-unthrottled") => {
