@@ -220,9 +220,32 @@ fn file_id(file: &File) -> Result<[u64; 3], &'static str> {
     Ok(id)
 }
 
+/// The long form of an existing path. An 8.3 alias such as `C:\Users\RUNNER~1`
+/// (the default `TEMP` of some accounts) names the same local folder, but the
+/// final path of an open handle always uses the long names. Unchanged when
+/// Windows cannot expand it.
+fn long_path(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLongPathNameW(short: *const u16, long: *mut u16, len: u32) -> u32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut long = vec![0u16; 32768];
+    // SAFETY: a terminated input and a writable buffer of the given length.
+    let n =
+        unsafe { GetLongPathNameW(wide.as_ptr(), long.as_mut_ptr(), long.len() as u32) } as usize;
+    if n == 0 || n >= long.len() {
+        return path.to_owned();
+    }
+    std::ffi::OsString::from_wide(&long[..n]).into()
+}
+
 fn same_location(path: &Path, resolved: &Path) -> bool {
     // The handle uses a verbatim drive prefix even for an ordinary DOS
     // path. Compare the drive and each component, preserving non-UTF8 names.
+    // Short 8.3 components are expanded first; links still differ.
+    let path = &long_path(path);
     let name = |c: Component<'_>| c.as_os_str().to_ascii_lowercase();
     local(resolved)
         && drive_letter(resolved) == drive_letter(path)
