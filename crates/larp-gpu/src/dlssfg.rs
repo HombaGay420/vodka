@@ -1812,14 +1812,15 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
-    // The first generated frame now; the others and the title's own at
-    // even steps of its frame time.
+    // The earlier timestamp measures title cadence. Generation and resource
+    // waits since then must not consume the gap after the first picture.
+    let first_show = Instant::now();
     p.show(host, Shown::Generated(0));
     let step = p.interval / (each + 1);
     for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
+        p.waiting.push_back((first_show + step * k, Shown::Generated(k as usize)));
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    p.waiting.push_back((first_show + step * each, Shown::Kept));
     drop(presenting);
     WAITING.notify_one();
     true
