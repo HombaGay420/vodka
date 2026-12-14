@@ -301,8 +301,8 @@ fn build() -> &'static [u8; 32] {
             );
         }
         let mut hash = blake3::Hasher::new();
-        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash_source_normalized(&mut hash, source);
+        for source in crate::cache_inputs::sources(include_str!("shader_cache.rs")) {
+            hash_source_normalized(&mut hash, source.as_ref());
         }
         hash.update(&limit.to_le_bytes());
         // So are the view heap's null slot (it differs by host GPU) and the

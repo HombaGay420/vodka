@@ -114,6 +114,8 @@ mod renderopt;
 mod rt;
 mod sampler;
 pub mod shader_cache;
+#[doc(hidden)]
+pub mod cache_inputs;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;
