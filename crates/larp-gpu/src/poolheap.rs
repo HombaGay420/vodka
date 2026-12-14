@@ -153,8 +153,6 @@ struct State {
     /// Old members still awaiting Resource::drop, by (object, address).
     /// Keep only their placement number, never a heap or a resource.
     late: HashMap<(usize, usize), u64>,
-    /// Most recent placement processed by place(), even if lay_out failed.
-    placement: u64,
     /// Reservations (with their placement) no heap could be made for: not
     /// tried again.
     refused: Vec<(usize, usize, u64)>,
@@ -196,28 +194,30 @@ impl State {
     fn release_views(&mut self, address: usize, placement: u64, keys: Vec<u64>, frame: u64) {
         if let Some(layout) = self.layouts.iter_mut().find(|l| l.contains(address, placement)) {
             layout.released.extend(keys);
-        } else if placement < self.placement {
+        } else {
+            // A reservation can be cut by another allocation without
+            // advancing the pool placement. Its layout is gone either way.
             self.reset.enqueue(keys, frame);
         }
     }
 
     fn retain_layouts(&mut self, placement: u64, live: &[(usize, usize)], frame: u64) {
-        self.placement = placement;
         self.layouts.retain_mut(|l| {
-            if l.placement < placement {
-                for (&address, m) in self.members.range(l.range.0..l.range.1) {
-                    if l.contains(address, m.placement) {
-                        self.late.insert((m.object, address), m.placement);
-                    }
+            if l.placement == placement && live.contains(&l.range) {
+                return true;
+            }
+            for (&address, m) in self.members.range(l.range.0..l.range.1) {
+                if l.contains(address, m.placement) {
+                    self.late.insert((m.object, address), m.placement);
                 }
             }
-            self.reset.add(l, placement, frame);
-            l.placement == placement && live.contains(&l.range)
+            self.reset.enqueue(std::mem::take(&mut l.released), frame);
+            false
         });
     }
 }
 
-/// Keys from superseded placements only. As in slotfree, allow three submit
+/// Keys from retired layouts only. As in slotfree, allow three submit
 /// frames for lists recorded before a reset to reach the queues. The host
 /// must still drain those queues before changing any shader-visible slot.
 #[derive(Default)]
@@ -227,12 +227,6 @@ struct ResetViews {
 }
 
 impl ResetViews {
-    fn add(&mut self, layout: &mut Layout, placement: u64, frame: u64) {
-        if layout.placement < placement {
-            self.enqueue(std::mem::take(&mut layout.released), frame);
-        }
-    }
-
     fn enqueue(&mut self, keys: Vec<u64>, frame: u64) {
         if !keys.is_empty() {
             self.keys.extend(keys);
@@ -293,11 +287,14 @@ static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// the pool.
 /// `casts`: the formats a texture's host copy is made castable to.
 pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESOURCE_DESC, casts: Box<[u32]>) {
+    let placement = crate::regions::pool_placements();
     if crate::regions::pool_range_of(address).is_none() {
         return;
     }
     let mut g = state();
-    let placement = crate::regions::pool_placements();
+    if placement != crate::regions::pool_placements() {
+        return;
+    }
     g.get_or_insert_with(State::default).add_member(address, Member { object, placement, end, desc, casts });
 }
 
@@ -326,7 +323,7 @@ pub(crate) fn gone(object: usize, address: usize) {
 /// `desc`, goes: placed in a heap or reserved with its tiles mapped
 /// (larpcity/larp#5693). `None`: it is made with memory of its own.
 pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
-    let found = place(address, desc);
+    let found = lookup(address, desc);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
     }
@@ -336,7 +333,7 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Wher
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB) (larpcity/larp#5693).
 pub(crate) fn buffer_where(address: usize, size: u64) -> Option<Where> {
-    let found = place(address, &buffer_desc(size));
+    let found = lookup(address, &buffer_desc(size));
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
     }
@@ -389,19 +386,25 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
-fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
+fn lookup(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
+    let placement = crate::regions::pool_placements();
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() {
         return None;
     }
-    let placement = crate::regions::pool_placements();
     let mut g = state();
-    let s = g.as_mut()?;
-    // The address lookup preceded STATE. If another placement arrived while
-    // we waited, the original range can no longer identify this reservation.
-    let (range, placement) = current_reservation(range, placement, crate::regions::pool_placements(), || {
-        crate::regions::pool_range_of(address)
-    })?;
+    place(g.as_mut()?, address, desc, range, placement)
+}
+
+fn place(
+    s: &mut State, address: usize, desc: &D3D12_RESOURCE_DESC, range: (usize, usize), placement: u64,
+) -> Option<Where> {
+    // The title could have replaced the reservation while we waited for
+    // STATE. Never place the old object into the new generation, even at
+    // the same address. Let this copy use independent storage instead.
+    if placement != crate::regions::pool_placements() {
+        return None;
+    }
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
         // The layouts of placements before this one go, and of reservations
         // the title freed: their heaps stay with what is still placed in
@@ -685,26 +688,6 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
     } else {
         1
     }
-}
-
-fn current_reservation(
-    range: (usize, usize),
-    observed: u64,
-    current: u64,
-    lookup: impl FnOnce() -> Option<(usize, usize)>,
-) -> Option<((usize, usize), u64)> {
-    let range = if observed == current { range } else { lookup()? };
-    Some((range, current))
-}
-
-#[test]
-fn waiting_for_pool_state_revalidates_only_a_changed_placement() {
-    let old = (0x10000, 0x30000);
-    let new = (0x10000, 0x20000);
-    assert_eq!(current_reservation(old, 4, 4, || panic!("duplicate lookup")), Some((old, 4)));
-    assert_eq!(current_reservation(old, 4, 5, || Some(new)), Some((new, 5)));
-    assert_eq!(current_reservation(old, 4, 5, || Some(old)), Some((old, 5)));
-    assert_eq!(current_reservation(old, 4, 5, || None), None);
 }
 
 /// The layout of reservation `range`, the pool's `placement`th, for
@@ -1503,6 +1486,36 @@ mod reset_tests {
     }
 
     #[test]
+    fn place_rejects_a_stale_reservation_before_mutating_layouts() {
+        let stale = crate::regions::pool_placements().wrapping_sub(1);
+        let mut s = State::default();
+        s.layouts.push(layout(stale, vec![17]));
+        // A changed range would normally evict the earlier layout. The
+        // stale caller must not retire it or attempt a new allocation.
+        assert!(place(&mut s, 0, &buffer_desc(PAGE as u64), (0, 2 * PAGE), stale).is_none());
+        assert_eq!(s.layouts.len(), 1);
+        assert_eq!(s.layouts[0].released, [17]);
+        assert!(s.reset.keys.is_empty());
+    }
+
+    #[test]
+    fn same_placement_range_loss_keeps_pending_and_late_keys() {
+        for drop_first in [true, false] {
+            let mut s = State::default();
+            s.add_member(0, test_member(1, 100));
+            s.layouts.push(layout(1, vec![11]));
+            let old = drop_first.then(|| s.remove_member(100, 0).unwrap());
+            s.retain_layouts(1, &[(PAGE, 2 * PAGE)], 10);
+            let placement = old.unwrap_or_else(|| s.remove_member(100, 0).unwrap());
+            s.release_views(0, placement, vec![22], 12);
+            assert!(s.late.is_empty());
+            assert!(s.reset.take(14, (9, 9)).is_none());
+            assert!(s.reset.take(15, (9, 8)).is_none());
+            assert_eq!(s.reset.take(15, (9, 9)), Some(HashSet::from([11, 22])));
+        }
+    }
+
+    #[test]
     fn reset_during_view_lookup_keeps_the_old_keys() {
         let mut s = State::default();
         s.add_member(0, test_member(1, 100));
@@ -1562,7 +1575,7 @@ mod reset_tests {
     #[test]
     fn reset_views_require_both_recording_grace_and_completed_submissions() {
         let mut reset = ResetViews::default();
-        reset.add(&mut layout(1, vec![42]), 2, 10);
+        reset.enqueue(vec![42], 10);
         assert!(reset.take(12, (50, 50)).is_none());
         assert!(reset.take(13, (60, 59)).is_none());
         assert_eq!(reset.take(14, (60, 60)), Some(HashSet::from([42])));
@@ -1571,15 +1584,16 @@ mod reset_tests {
 
     #[test]
     fn reset_views_ignore_current_ranges_and_wait_for_the_latest_reset() {
-        let mut reset = ResetViews::default();
-        let mut active = layout(2, vec![22]);
-        reset.add(&mut active, 2, 10);
-        assert!(reset.keys.is_empty());
-        assert_eq!(active.released, [22]);
-        reset.add(&mut layout(1, vec![11]), 2, 10);
-        reset.add(&mut active, 3, 12);
-        assert!(reset.take(14, (60, 60)).is_none());
-        assert_eq!(reset.take(15, (60, 60)), Some(HashSet::from([11, 22])));
+        let mut s = State::default();
+        s.layouts.push(layout(2, vec![22]));
+        s.retain_layouts(2, &[(0, PAGE)], 10);
+        assert!(s.reset.keys.is_empty());
+        assert_eq!(s.layouts[0].released, [22]);
+        s.layouts.push(layout(1, vec![11]));
+        s.retain_layouts(2, &[(0, PAGE)], 10);
+        s.retain_layouts(3, &[], 12);
+        assert!(s.reset.take(14, (60, 60)).is_none());
+        assert_eq!(s.reset.take(15, (60, 60)), Some(HashSet::from([11, 22])));
     }
 }
 
