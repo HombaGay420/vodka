@@ -1446,18 +1446,23 @@ impl Presenting {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
         }
-        ran.then(|| self.present())
+        ran.then(|| self.present()).flatten()
     }
 
-    fn present(&self) -> Instant {
+    /// When the swap chain took the picture; none if Present failed.
+    fn present(&self) -> Option<Instant> {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         let (sync_interval, flags) = crate::host::present_params();
         // A blocking Present already consumes part of the interval.
         let at = Instant::now();
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, flags) });
+        let result = unsafe { self.swap_chain.Present(sync_interval, flags) };
+        crate::host::presented(result);
+        if result.is_err() {
+            return None;
+        }
         PRESENTED.fetch_add(1, Relaxed);
-        at
+        Some(at)
     }
 
     /// The title's next frame is here: of what still waits, the generated
@@ -1758,6 +1763,9 @@ pub(crate) fn present(
         return false;
     }
     let _zone = larp_tracy::zone!("frame generation: present");
+    // Sample title cadence before catch_up can block on the previous Present.
+    // The same interval feeds FSR frameTimeDelta and the pacing filter.
+    let arrived = Instant::now();
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
         return false;
@@ -1773,9 +1781,8 @@ pub(crate) fn present(
     p.reap();
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
-    let now = Instant::now();
-    if let Some(last) = p.last.replace(now) {
-        p.step = now.duration_since(last);
+    if let Some(last) = p.last.replace(arrived) {
+        p.step = arrived.duration_since(last);
         // Half the last step and half the one before: one long frame does
         // not double the next frame's steps.
         let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(100));
