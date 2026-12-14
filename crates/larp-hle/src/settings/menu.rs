@@ -137,6 +137,8 @@ struct CloseHold {
     /// Only closing buttons held continuously since close can outlast the deadline.
     sources: u32,
     deadline: Instant,
+    /// The bounded wait ended with a closing control still held (logged once).
+    warned: bool,
 }
 
 #[derive(Default)]
@@ -255,6 +257,7 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         } else {
             s.menu.open = true;
             s.menu.swallow = None;
+            tracing::info!("settings menu: opened");
             show(s);
         }
         return true;
@@ -327,10 +330,15 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             if anything && Instant::now() < hold.deadline {
                 return true;
             }
+            if anything && hold.sources != 0 && !hold.warned {
+                hold.warned = true;
+                tracing::warn!(held = hold.sources, "settings menu: returning input with controls still held");
+            }
             // The grace period is bounded even if Escape, F10 or a single
             // pad's B never comes up. GameInput filters just those sources.
             if hold.sources == 0 {
                 s.menu.swallow = None;
+                tracing::info!("settings menu: input returned to game");
             }
         }
         return false;
@@ -376,7 +384,10 @@ fn close_with(s: &mut State, sources: u32) {
     s.menu.swallow = Some(CloseHold {
         sources: s.menu.held & sources,
         deadline: Instant::now() + SWALLOW_MAX,
+        warned: false,
     });
+    // Once per transition, never per poll (#1211).
+    tracing::info!(held = s.menu.held & sources, "settings menu: closed, waiting for menu controls to be released");
     overlay::hide();
 }
 
