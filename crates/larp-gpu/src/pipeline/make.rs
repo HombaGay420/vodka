@@ -2732,12 +2732,43 @@ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
+// A single Windows processor group has at most 64 logical processors.
+// Reject incomplete topology (including restricted parallelism).
+#[cfg(all(windows, target_pointer_width = "64"))]
+fn physical_cores(logical: usize) -> Option<usize> {
+    use windows_sys::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, RelationProcessorCore};
+
+    let mut records = [[0u64; 6]; 64];
+    let mut bytes = std::mem::size_of_val(&records) as u32;
+    // SAFETY: the aligned output buffer covers the supplied byte count.
+    let ok = unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, records.as_mut_ptr().cast(), &mut bytes) };
+    if ok == 0 || bytes == 0 || bytes % 48 != 0 {
+        return None;
+    }
+    let count = bytes as usize / 48;
+    let mut seen = 0u64;
+    for row in records.get(..count)? {
+        // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX with one GROUP_AFFINITY.
+        let mask = row[4];
+        if row[0] != 48u64 << 32 || row[3] >> 48 != 1 || row[5] as u16 != 0 || mask == 0 || seen & mask != 0 {
+            return None;
+        }
+        seen |= mask;
+    }
+    (seen.count_ones() as usize == logical).then_some(count)
+}
+
+#[cfg(not(all(windows, target_pointer_width = "64")))]
+fn physical_cores(_: usize) -> Option<usize> {
+    None
+}
+
 #[derive(Clone, Copy)]
 enum WorkerPolicy {
     Default,
     // More than eight concurrent jobs can crash the AMD compiler (larp #208).
     Amd,
-    Balanced,
+    Balanced(usize),
 }
 
 fn worker_limits(logical: usize, ram_gib: Option<u64>, asked: Option<usize>, policy: WorkerPolicy) -> (usize, usize) {
@@ -2747,7 +2778,18 @@ fn worker_limits(logical: usize, ram_gib: Option<u64>, asked: Option<usize>, pol
     let cap = match policy {
         WorkerPolicy::Default => usize::MAX,
         WorkerPolicy::Amd => 8,
-        WorkerPolicy::Balanced => (logical / 2).max(1),
+        WorkerPolicy::Balanced(cores) => {
+            // One worker per core plus half the extra SMT contexts.
+            let cpu = cores + logical.saturating_sub(cores) / 2;
+            // Keep the small-memory tiers. Budget 3 GiB installed per
+            // worker above 32 GiB, then fit to actual free RAM as usual.
+            let memory = match ram_gib {
+                Some(gib) if gib > 32 => (gib / 3).min(24) as usize,
+                _ => memory_cap(ram_gib),
+            };
+            let n = cpu.min(logical).min(memory).max(1);
+            return (n, n);
+        }
     };
     (default_workers_for(logical, ram_gib).min(cap), hold_workers_for(logical, ram_gib).min(cap))
 }
@@ -2799,7 +2841,7 @@ fn worker_plan(
 
 /// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
 /// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
-/// `balanced` opts into half the logical CPUs even on AMD, retaining RAM limits.
+/// `balanced` opts into core + half-SMT sizing on Windows, even on AMD.
 fn worker_count() -> WorkerPlan {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
@@ -2808,8 +2850,8 @@ fn worker_count() -> WorkerPlan {
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
     let mode = env_val.as_deref().map(|s| s.trim().to_ascii_lowercase());
-    let policy = if mode.as_deref() == Some("balanced") {
-        WorkerPolicy::Balanced
+    let policy = if let Some(cores) = mode.as_deref().filter(|m| *m == "balanced").and_then(|_| physical_cores(logical)) {
+        WorkerPolicy::Balanced(cores)
     } else if larp_shader::emit::host_is_amd() {
         WorkerPolicy::Amd
     } else {
@@ -3816,13 +3858,15 @@ mod tests {
 
     #[test]
     fn balanced_workers_respect_cpu_and_memory_limits() {
-        let limits = |cpu, ram| worker_limits(cpu, Some(ram), None, WorkerPolicy::Balanced);
-        assert_eq!(limits(1, 63), (1, 1));
-        assert_eq!(limits(24, 63), (12, 12));
-        assert_eq!(limits(24, 31), (8, 8));
-        assert_eq!(limits(40, 63), (16, 16));
-        let plan = worker_plan(24, Some(63), None, WorkerPolicy::Balanced, Some(6 * GIB), Some(3), true);
-        assert_eq!(plan, WorkerPlan { steady: 3, initial: 4, spawn: 12 });
+        let limits = |cpu, cores, ram| worker_limits(cpu, Some(ram), None, WorkerPolicy::Balanced(cores));
+        assert_eq!(limits(1, 1, 63), (1, 1));
+        assert_eq!(limits(12, 12, 63), (12, 12));
+        assert_eq!(limits(24, 12, 63), (18, 18));
+        assert_eq!(limits(24, 16, 63), (20, 20));
+        assert_eq!(limits(24, 12, 31), (8, 8));
+        assert_eq!(limits(64, 32, 127), (24, 24));
+        let plan = worker_plan(24, Some(63), None, WorkerPolicy::Balanced(12), Some(6 * GIB), Some(3), true);
+        assert_eq!(plan, WorkerPlan { steady: 3, initial: 4, spawn: 18 });
     }
 
     #[test]
