@@ -397,15 +397,17 @@ fn append_entry(
     let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
         return Ok(WriteOutcome::Oversized);
     };
-    let loc = Loc {
+    let mut loc = Loc {
         offset: files.data_end,
         path_len,
         len,
-        crc: zlib_rs::crc32::crc32(0, bytes),
+        crc: 0,
     };
     if files.data_end.saturating_add(loc.record_len()) > store.cap {
         return Ok(WriteOutcome::OverCap);
     }
+    // Avoid scanning decoded textures that cannot fit in the remaining space.
+    loc.crc = zlib_rs::crc32::crc32(0, bytes);
     let head_len = RECORD_HEAD + entry.path.len();
     let merge = bytes.len() <= WRITE_MERGE_MAX;
     write_buf.clear();
@@ -955,6 +957,25 @@ mod tests {
         assert_eq!(parse_cap_bytes(Some(" 64 ")), 64 << 30);
         assert_eq!(parse_cap_bytes(Some("not-a-number")), DEFAULT_CAP_GB << 30);
         assert_eq!(parse_cap_bytes(Some("18446744073709551615")), u64::MAX);
+    }
+
+    #[test]
+    fn record_cap_includes_the_path_and_accepts_an_exact_fit() {
+        let dir = TempDir::new("cap_boundary");
+        let file = fake_file("textures.rpf");
+        let data = [1; 4096];
+        let cap = HEADER + (RECORD_HEAD + file.path.len() + data.len()) as u64;
+        let store = Store::new(&dir.0, cap);
+        let mut files = load(&store, &dir.0).unwrap();
+        let mut buf = Vec::new();
+        let too_big = make_entry(&file, 0, &[2; 4097]);
+        assert!(matches!(append_entry(&store, &mut files, &too_big, &mut buf), Ok(WriteOutcome::OverCap)));
+        assert_eq!(files.data_end, HEADER);
+        assert!(buf.is_empty());
+        let exact = make_entry(&file, 0, &data);
+        assert!(matches!(append_entry(&store, &mut files, &exact, &mut buf), Ok(WriteOutcome::Stored)));
+        assert_eq!(files.data_end, cap);
+        assert_eq!(store.index.read().unwrap()[&exact.key].crc, zlib_rs::crc32::crc32(0, &data));
     }
 
     #[test]
