@@ -363,12 +363,27 @@ impl CopyOrder {
         if self.published.load(Ordering::Acquire) >= value {
             return;
         }
+        self.ensure_slow(value, enqueue);
+    }
+
+    fn ensure_slow(&self, value: u64, enqueue: impl FnOnce()) {
         let _guard = self.submitting.lock().unwrap_or_else(|e| e.into_inner());
         if self.published.load(Ordering::Relaxed) < value {
             enqueue();
             self.published.store(value, Ordering::Release);
         }
     }
+}
+
+#[test]
+fn copy_order_rechecks_after_another_caller_publishes() {
+    let order = CopyOrder::default();
+    // Both callers missed the fast path before a third caller published 9.
+    // Resume directly at the lock, without depending on thread scheduling.
+    order.ensure(9, || {});
+    order.ensure_slow(7, || panic!("older wait submitted after a newer one"));
+    order.ensure_slow(9, || panic!("duplicate wait submitted"));
+    assert_eq!(order.published.load(Ordering::Acquire), 9);
 }
 
 #[test]
