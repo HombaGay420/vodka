@@ -4,6 +4,7 @@ use super::*;
 pub struct ShaderPackAudit {
     pub vodka_files: usize,
     release_files: usize,
+    binding_files: usize,
     /// Shader files and pack markers that are not VODKA's (see [`release_shader_name`]).
     pub foreign_files: Vec<PathBuf>,
     pub foreign_dxil: usize,
@@ -45,6 +46,10 @@ pub(crate) fn release_shader_name(name: &str) -> bool {
     )
 }
 
+fn is_binding_metadata(name: &str) -> bool {
+    matches!(shader_extension(name), Some("cbvs" | "srvs" | "tsrvs" | "tuavs"))
+}
+
 /// Audits `dir` for foreign shader-pack files (e.g. Victory/ReVictory or LarpCity packs
 /// mixed into VODKA's `shader-replace/`).
 pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
@@ -75,6 +80,7 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
             audit.vodka_files += 1;
             if RELEASE_SHADERS.binary_search(&name).is_ok() {
                 audit.release_files += 1;
+                audit.binding_files += usize::from(is_binding_metadata(name));
             }
         } else if lower == ".shader-pack-version" || release_shader_name(&lower) {
             if lower == ".shader-pack-version" {
@@ -149,6 +155,17 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
         && audit.release_files < RELEASE_SHADERS.len()
     {
         let missing = RELEASE_SHADERS.len() - audit.release_files;
+        let metadata = RELEASE_SHADERS.iter().filter(|name| is_binding_metadata(name)).count();
+        if metadata == audit.binding_files + missing {
+            return Check::new(
+                "shaders",
+                title,
+                Status::Warn,
+                format!(
+                    "Incomplete shader binding metadata ({missing} missing). Extract shader-replace from the matching release archive. Prepare Shaders cannot recreate these files."
+                ),
+            );
+        }
         return Check::new(
             "shaders",
             title,
@@ -215,6 +232,7 @@ mod tests {
             let check = check_shader_replace(&config, temp.path());
             assert_eq!(check.status, Status::Warn);
             assert!(check.detail.contains("1 missing") && check.fix.is_none());
+            assert!(check.detail.contains("binding metadata"));
             fs::write(dir.join(name), b"fixture").unwrap();
         }
     }
