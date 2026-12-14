@@ -248,6 +248,8 @@ fn heap_ranks_preserve_first_match_and_sparse_order() {
     for n in 0..=COMPACT_HEAPS {
         let heaps: Vec<_> = (0..n).map(|i| (i as u64 * 17 % 53 + 1) << 16).collect();
         let rank = heap_ranks(&heaps);
+        assert_eq!(rank.is_some(), n >= 16, "heap count {n}");
+        let Some(rank) = rank else { continue };
         for id in 0..=54 {
             let heap = id << 16;
             assert_eq!(rank.get(&heap).copied(), heaps.iter().position(|&h| h == heap));
