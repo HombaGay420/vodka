@@ -2044,10 +2044,10 @@ mod scheduler_tests {
 
     #[test]
     fn translator_priority_preserves_the_existing_normal_overrides() {
-        for asked in [None, Some("fast"), Some("Normal"), Some("")] {
+        for asked in [None, Some("fast"), Some("")] {
             assert_eq!(policy_for(asked), TranslatorPolicy { boost: true, disable_throttling: true });
         }
-        for asked in ["normal", "NORMAL", " normal ", "0", "off", "OFF"] {
+        for asked in ["normal", "NORMAL", "Normal", " normal ", "0", "off", "OFF", "Off"] {
             assert_eq!(policy_for(Some(asked)), TranslatorPolicy { boost: false, disable_throttling: false });
         }
     }
