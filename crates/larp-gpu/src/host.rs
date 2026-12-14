@@ -15389,9 +15389,9 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-        let detail = hitch_detail::enabled().map(|t| t.take());
         #[cfg(feature = "diagnostics")]
         let fence_waits = crate::fence::waits::drain();
+        let detail = hitch_detail::enabled().map(|t| t.take());
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
         let thresh = hitch_threshold_us();
