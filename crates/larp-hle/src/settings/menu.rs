@@ -1,4 +1,5 @@
-//! The settings menu over the game: toggled with F10, driven by a pad's
+//! The settings menu over the game: toggled with F10, View + Menu or
+//! LB + RB + View on one controller (#500), driven by a pad's
 //! d-pad or left stick, A and B and the shoulders, or by the keyboard's
 //! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
 //! gives the buttons held at each of its polls). The menu takes the input
@@ -138,6 +139,8 @@ struct CloseHold {
     /// Only closing buttons held continuously since close can outlast the deadline.
     sources: u32,
     deadline: Instant,
+    /// The bounded wait ended with a closing control still held (logged once).
+    warned: bool,
 }
 
 #[derive(Default)]
@@ -257,6 +260,7 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         } else {
             s.menu.open = true;
             s.menu.swallow = None;
+            tracing::info!("settings menu: opened");
             show(s);
         }
         return true;
@@ -329,10 +333,15 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             if anything && Instant::now() < hold.deadline {
                 return true;
             }
+            if anything && hold.sources != 0 && !hold.warned {
+                hold.warned = true;
+                tracing::warn!(held = hold.sources, "settings menu: returning input with controls still held");
+            }
             // The grace period is bounded even if Escape, F10 or a single
             // pad's B never comes up. GameInput filters just those sources.
             if hold.sources == 0 {
                 s.menu.swallow = None;
+                tracing::info!("settings menu: input returned to game");
             }
         }
         return false;
@@ -392,7 +401,10 @@ fn close_with(s: &mut State, sources: u32) {
     s.menu.swallow = Some(CloseHold {
         sources: s.menu.held & sources,
         deadline: Instant::now() + SWALLOW_MAX,
+        warned: false,
     });
+    // Once per transition, never per poll (#1211).
+    tracing::info!(held = s.menu.held & sources, "settings menu: closed, waiting for menu controls to be released");
     overlay::hide();
 }
 
@@ -554,6 +566,8 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
 }
 
 fn act_on_controls(s: &mut State, act: u32) {
+    // In controller-only mode this page just explains the startup setting (#395).
+    let act = if mnk::controller_only() { act & (LEFT | RIGHT | PREV_PAGE | NEXT_PAGE | BACK) } else { act };
     let list = control_rows();
     let at = s.menu.cursor[CONTROLS_PAGE].min(list.len().saturating_sub(1));
     let Some(&row) = list.get(at) else { return };
@@ -777,7 +791,10 @@ fn when_text(when: When) -> (&'static str, Tone) {
 }
 
 fn title_bar(page: usize) -> Row {
-    let mut title = vec![span(1, "Settings", Tone::Heading)];
+    let mut title = vec![
+        span(1, "Settings", Tone::Heading),
+        span(11, "F10 / View+Menu / LB+RB+View", Tone::Dim),
+    ];
     let mut column = 42;
     for (i, name) in ["Picture", "Untested", "Controls"].iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
@@ -875,6 +892,19 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
 }
 
 fn show_controls(s: &State) {
+    if mnk::controller_only() {
+        let rows = vec![
+            title_bar(CONTROLS_PAGE),
+            rule(),
+            row(Band::Plain, vec![span(1, "Controller only (LARP_CONTROLS=pad)", Tone::Heading)]),
+            row(Band::Plain, vec![span(1, "F9, F10 and keyboard navigation in this menu still work.", Tone::Text)]),
+            row(Band::Plain, vec![span(1, "Remove LARP_CONTROLS and restart to enable mouse and keyboard.", Tone::Text)]),
+            rule(),
+            row(Band::Plain, vec![span(1, "Left/Right tab   B/Esc close   F10 hide", Tone::Dim)]),
+        ];
+        overlay::show(Panel { columns: COLUMNS, rows });
+        return;
+    }
     let list = control_rows();
     let at = s.menu.cursor[CONTROLS_PAGE].min(list.len().saturating_sub(1));
     let top = s.menu.top[CONTROLS_PAGE];
@@ -1272,6 +1302,19 @@ mod tests {
         assert!(poll_back(&mut s, 0));
         assert!(poll_back(&mut s, BACK));
         assert!(!s.menu.open);
+    }
+
+    #[test]
+    fn a_held_pad_shortcut_toggles_the_overlay_once_per_press() {
+        let mut s = open_menu();
+        s.menu.open = false;
+        for open in [true, false] {
+            assert!(poll(&mut s, TOGGLE, true, &[]));
+            assert_eq!(s.menu.open, open);
+            assert!(poll(&mut s, TOGGLE, true, &[]));
+            assert_eq!(s.menu.open, open);
+            assert_eq!(poll(&mut s, 0, false, &[]), open);
+        }
     }
 
     #[test]
