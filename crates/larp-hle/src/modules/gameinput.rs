@@ -231,13 +231,26 @@ fn effective_feedback(strength: u32, input: Option<LastInput>) -> u32 {
     if input == Some(LastInput::KeyboardMouse) { 0 } else { strength }
 }
 
-pub(crate) fn set_feedback_strength(strength: u32) {
+/// A slider change: saves a valid `strength` and gives the level to apply
+/// for the current input; `None` for an out-of-range value, which is ignored.
+fn slider_feedback(saved: &mut u32, strength: u32, input: Option<LastInput>) -> Option<u32> {
     if strength > 10 {
-        return;
+        return None;
     }
-    let mut saved = lock(&FEEDBACK_STRENGTH);
     *saved = strength;
-    feedback::set_feedback_strength(effective_feedback(strength, last_input()));
+    Some(effective_feedback(strength, input))
+}
+
+/// An input switch: the level to apply, or `None` when the source is unchanged.
+fn switch_feedback(saved: u32, last: Option<LastInput>, input: LastInput) -> Option<u32> {
+    (last != Some(input)).then(|| effective_feedback(saved, Some(input)))
+}
+
+pub(crate) fn set_feedback_strength(strength: u32) {
+    let mut saved = lock(&FEEDBACK_STRENGTH);
+    if let Some(level) = slider_feedback(&mut saved, strength, last_input()) {
+        feedback::set_feedback_strength(level);
+    }
 }
 
 pub(crate) fn note_input(input: LastInput) {
@@ -245,8 +258,11 @@ pub(crate) fn note_input(input: LastInput) {
         return;
     }
     let saved = lock(&FEEDBACK_STRENGTH);
+    let level = switch_feedback(*saved, last_input(), input);
     LAST_INPUT.store(input.code(), Ordering::Relaxed);
-    feedback::set_feedback_strength(effective_feedback(*saved, Some(input)));
+    if let Some(level) = level {
+        feedback::set_feedback_strength(level);
+    }
 }
 
 #[test]
@@ -257,6 +273,45 @@ fn keyboard_mutes_feedback_without_overriding_the_title_slider() {
             assert_eq!(effective_feedback(strength, source), strength);
         }
     }
+}
+
+#[test]
+fn feedback_follows_input_switches_and_slider_changes() {
+    use LastInput::{KeyboardMouse as Kbm, Pad, PlayStationPad as Ps};
+    // The same transitions as note_input and set_feedback_strength, with
+    // the applied level recorded instead of sent to the hardware.
+    struct Sim {
+        saved: u32,
+        last: Option<LastInput>,
+    }
+    impl Sim {
+        fn input(&mut self, input: LastInput) -> Option<u32> {
+            let level = switch_feedback(self.saved, self.last, input);
+            self.last = Some(input);
+            level
+        }
+        fn slider(&mut self, strength: u32) -> Option<u32> {
+            slider_feedback(&mut self.saved, strength, self.last)
+        }
+    }
+    let mut sim = Sim { saved: 10, last: None };
+    // Before any input the slider applies as before.
+    assert_eq!(sim.slider(7), Some(7));
+    assert_eq!(sim.input(Ps), Some(7));
+    assert_eq!(sim.input(Ps), None);
+    assert_eq!(sim.input(Kbm), Some(0));
+    assert_eq!(sim.input(Kbm), None);
+    // A slider change while muted is kept but not applied.
+    assert_eq!(sim.slider(3), Some(0));
+    assert_eq!(sim.slider(11), None);
+    assert_eq!(sim.input(Pad), Some(3));
+    // Zero is a valid level and survives a keyboard round trip.
+    assert_eq!(sim.slider(0), Some(0));
+    assert_eq!(sim.input(Kbm), Some(0));
+    assert_eq!(sim.input(Ps), Some(0));
+    assert_eq!(sim.slider(10), Some(10));
+    assert_eq!(sim.input(Kbm), Some(0));
+    assert_eq!(sim.input(Pad), Some(10));
 }
 
 /// The kind of device the player used last; `None` until any input is seen.
