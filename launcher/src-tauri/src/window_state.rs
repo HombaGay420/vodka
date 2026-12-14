@@ -221,6 +221,9 @@ fn webview_directory(base: &Path) -> anyhow::Result<std::path::PathBuf> {
 }
 
 // Try a separate persistent profile once. Never rename or delete the user's data.
+// The main profile is still tried first on every launch, so it is used again as
+// soon as it works (for example after a WebView2 update); each fallback is logged
+// with both paths so a repeated recovery is visible in launcher.log.
 #[cfg(any(windows, test))]
 fn with_profile_retry<T, E: std::fmt::Display>(
     base: &Path,
@@ -234,6 +237,11 @@ fn with_profile_retry<T, E: std::fmt::Display>(
             if std::fs::create_dir_all(&profile).is_err() {
                 return Err(err);
             }
+            eprintln!(
+                "WebView profile in {} could not be opened ({err}); using the recovery profile in {}",
+                base.join("webview").display(),
+                profile.display()
+            );
             retry(profile).map_err(|_| err)
         }
         result => result,
