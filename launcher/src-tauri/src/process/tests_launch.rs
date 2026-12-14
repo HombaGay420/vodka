@@ -1,36 +1,6 @@
 use super::*;
 
 #[test]
-fn auto_soft_matches_play_and_balanced_without_overwriting_the_manual_value() {
-    const KEY: &str = "LARP_MIP_BIAS";
-    assert!(is_managed_larp_env(KEY));
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let mut config = shader_config(root);
-    for (manual, auto, expected) in [
-        (None, false, None),
-        (None, true, Some("auto-soft")),
-        (Some(-0.5), false, Some("-0.5")),
-        (Some(-0.5), true, Some("auto-soft")),
-        (Some(-0.5), false, Some("-0.5")),
-        (Some(0.0), false, Some("0")),
-    ] {
-        config.launch.mip_bias = manual;
-        config.launch.auto_mip_bias = auto;
-        config.launch.prepare_mode = "balanced".into();
-        for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
-            let child = prepare_command(&config, root, kind).unwrap();
-            let value = child.get_envs()
-                .find(|(name, _)| name.eq_ignore_ascii_case(KEY))
-                .and_then(|(_, value)| value);
-            let wanted = if kind == Kind::Profile { None } else { expected };
-            assert_eq!(value, wanted.map(std::ffi::OsStr::new), "{kind:?}");
-            assert_eq!(config.launch.mip_bias, manual);
-        }
-    }
-}
-
-#[test]
 fn truekeys_requires_both_loaders_and_the_ini() {
     let temp = tempfile::tempdir().unwrap();
     let game = temp.path();
@@ -279,6 +249,36 @@ fn balanced_matches_play_manifest_inputs_without_play_side_effects() {
         ],
     );
     assert!(root.join(MFG_UI_INI).is_file());
+}
+
+#[test]
+fn auto_soft_matches_play_and_balanced_without_overwriting_the_manual_value() {
+    const KEY: &str = "LARP_MIP_BIAS";
+    assert!(is_managed_larp_env(KEY));
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut config = shader_config(root);
+    for (manual, auto, expected) in [
+        (None, false, None),
+        (None, true, Some("auto-soft")),
+        (Some(-0.5), false, Some("-0.5")),
+        (Some(-0.5), true, Some("auto-soft")),
+        (Some(-0.5), false, Some("-0.5")),
+        (Some(0.0), false, Some("0")),
+    ] {
+        config.launch.mip_bias = manual;
+        config.launch.auto_mip_bias = auto;
+        config.launch.prepare_mode = "balanced".into();
+        for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
+            let child = prepare_command(&config, root, kind).unwrap();
+            let value = child.get_envs()
+                .find(|(name, _)| name.eq_ignore_ascii_case(KEY))
+                .and_then(|(_, value)| value);
+            let wanted = if kind == Kind::Profile { None } else { expected };
+            assert_eq!(value, wanted.map(std::ffi::OsStr::new), "{kind:?}");
+            assert_eq!(config.launch.mip_bias, manual);
+        }
+    }
 }
 
 #[test]
