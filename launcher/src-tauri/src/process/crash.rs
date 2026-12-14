@@ -195,46 +195,6 @@ mod tests {
     }
 
     #[test]
-    fn llvm_cast_requires_the_terminal_pair_and_a_matching_fast_fail() {
-        let header = "Program aborted due to an unhandled Error:";
-        let cast = "Invalid cast (Producer: 'LLVM7.0.1' Reader: 'LLVM 7.0.1')";
-        let code = 0xc000_0409;
-        let pair = [header, cast];
-        assert_eq!(card(code, &pair, None).id, "llvm-cast");
-        assert_ne!(card(1, &pair, None).id, "llvm-cast");
-        for lines in [
-            vec![header],
-            vec![cast],
-            vec![header, "progress", cast],
-            vec![header, cast, "progress"],
-            vec![header, "title said: Invalid cast"],
-            vec!["panicked at src/lib.rs:5", header, cast],
-            vec![
-                "larp: unhandled exception 0xc0000409 at other.dll+0x1234",
-                header,
-                cast,
-            ],
-        ] {
-            assert_ne!(card(code, &lines, None).id, "llvm-cast", "{lines:?}");
-        }
-        let mut d = Diagnostics::default();
-        for text in pair {
-            d.observe(
-                Kind::Play,
-                &Line {
-                    source: "stdout",
-                    text: text.into(),
-                },
-                &text.to_ascii_lowercase(),
-            );
-        }
-        assert_ne!(
-            classify(Some(code as i32), &d, "", None, None).id,
-            "llvm-cast"
-        );
-    }
-
-    #[test]
     fn require_matching_site_and_hardware_for_driver_advice() {
         let amd = "larp: unhandled exception 0xc0000005 at AMDxc64.dll+0xd5aab3";
         let result = card(ACCESS, &[amd], Some(0x1002));
@@ -274,6 +234,46 @@ mod tests {
             )
             .id,
             "watchdog"
+        );
+    }
+
+    #[test]
+    fn llvm_cast_requires_the_terminal_pair_and_a_matching_fast_fail() {
+        let header = "Program aborted due to an unhandled Error:";
+        let cast = "Invalid cast (Producer: 'LLVM7.0.1' Reader: 'LLVM 7.0.1')";
+        let code = 0xc000_0409;
+        let pair = [header, cast];
+        assert_eq!(card(code, &pair, None).id, "llvm-cast");
+        assert_ne!(card(1, &pair, None).id, "llvm-cast");
+        for lines in [
+            vec![header],
+            vec![cast],
+            vec![header, "progress", cast],
+            vec![header, cast, "progress"],
+            vec![header, "title said: Invalid cast"],
+            vec!["panicked at src/lib.rs:5", header, cast],
+            vec![
+                "larp: unhandled exception 0xc0000409 at other.dll+0x1234",
+                header,
+                cast,
+            ],
+        ] {
+            assert_ne!(card(code, &lines, None).id, "llvm-cast", "{lines:?}");
+        }
+        let mut d = Diagnostics::default();
+        for text in pair {
+            d.observe(
+                Kind::Play,
+                &Line {
+                    source: "stdout",
+                    text: text.into(),
+                },
+                &text.to_ascii_lowercase(),
+            );
+        }
+        assert_ne!(
+            classify(Some(code as i32), &d, "", None, None).id,
+            "llvm-cast"
         );
     }
 

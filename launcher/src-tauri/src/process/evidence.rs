@@ -1,5 +1,13 @@
 use super::*;
 
+#[derive(Default, PartialEq)]
+enum LlvmAbort {
+    #[default]
+    None,
+    Header,
+    InvalidCast,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum StartupError {
@@ -95,14 +103,6 @@ impl ArchiveFailure {
             zeros,
         })
     }
-}
-
-#[derive(Default, PartialEq)]
-enum LlvmAbort {
-    #[default]
-    None,
-    Header,
-    InvalidCast,
 }
 
 #[derive(Default)]
