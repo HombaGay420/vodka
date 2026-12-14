@@ -210,6 +210,13 @@ fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn has_agility_core(root: &Path) -> bool {
+    // The D3D12 loader resolves the exported SDK path relative to the runner.
+    let core = root.join("D3D12").join("D3D12Core.dll");
+    core.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
 pub fn runtime_dir(exe: &Path) -> Result<PathBuf> {
     config::validate_path("larpExe", exe)?;
     Ok(exe
@@ -1211,6 +1218,10 @@ impl Runner {
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
+        #[cfg(target_os = "windows")]
+        if kind != Kind::Profile {
+            ensure!(has_agility_core(&root), "missing-agility-core");
+        }
         // A portable config may have been created on an RTX machine. Only
         // change this launch, preserving the saved choices for that PC.
         let mut config = config;
@@ -1842,6 +1853,21 @@ fn cpp_specific_hint(lower: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn agility_core_is_relative_to_the_selected_runner() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("D3D12Core.dll"), [1]).unwrap();
+        assert!(!has_agility_core(root));
+        fs::create_dir(root.join("D3D12")).unwrap();
+        let core = root.join("D3D12/D3D12Core.dll");
+        fs::write(&core, []).unwrap();
+        assert!(!has_agility_core(root));
+        fs::write(&core, [1]).unwrap();
+        assert!(has_agility_core(root));
+    }
 
     const HOST: &str = "2026-12-12T10:41:33.655710Z ERROR larp_gpu::host: host device: no D3D12 device; command lists will not run error=Fehler (0x887E0003)";
     const SDK: &str = "Error: The D3D12 SDK version configuration of the host exe is invalid.";
