@@ -99,6 +99,12 @@ Choose **Performance overlay size** in **Graphics** or **F10 → Picture** to re
 
 FSR is also available for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`). The benchmark figures below count native rendered frames with frame generation disabled.
 
+### Capturing borderless gameplay on Windows
+
+If a recording only shows the base frame rate with frame generation enabled, try setting `LARP_BORDERLESS_COMPOSED=1` before starting the launcher. Select **Borderless** and compare a short recording of the same scene with and without the variable. Remove it and restart the launcher to revert.
+
+This makes a window that would fill the monitor one pixel shorter to encourage desktop composition. Capture results depend on the driver and recording software. The adjustment is skipped under Wine, when the picture is already letterboxed, or when `LARP_BORDERLESS_EXACT=1` takes precedence.
+
 ### PC Setup
 
 The launcher's **PC Setup** page checks the usual causes of crashes and low frame rates: pagefile, NVIDIA shader cache profile, which GPU runs `vodka.exe` on PCs with two GPUs, hardware-accelerated GPU scheduling, driver version, game files, controller remappers, overlays, RAM and disk space, plus settings for your card's VRAM. **Apply all recommended** fixes them in one go (pagefile and GPU scheduling ask for administrator approval and a restart). Coming from LarpCity? The same page finds your LarpCity saves and imports them, backing up VODKA's own saves first.
