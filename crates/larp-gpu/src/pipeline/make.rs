@@ -2732,13 +2732,23 @@ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
-// AMD's driver compiler can crash with more than eight jobs in flight
-// (larp #208). Keep explicit overrides and the lower memory caps.
-fn worker_limits(logical: usize, ram_gib: Option<u64>, asked: Option<usize>, amd: bool) -> (usize, usize) {
+#[derive(Clone, Copy)]
+enum WorkerPolicy {
+    Default,
+    // More than eight concurrent jobs can crash the AMD compiler (larp #208).
+    Amd,
+    Balanced,
+}
+
+fn worker_limits(logical: usize, ram_gib: Option<u64>, asked: Option<usize>, policy: WorkerPolicy) -> (usize, usize) {
     if let Some(n) = asked {
         return (n, n);
     }
-    let cap = if amd { 8 } else { usize::MAX };
+    let cap = match policy {
+        WorkerPolicy::Default => usize::MAX,
+        WorkerPolicy::Amd => 8,
+        WorkerPolicy::Balanced => (logical / 2).max(1),
+    };
     (default_workers_for(logical, ram_gib).min(cap), hold_workers_for(logical, ram_gib).min(cap))
 }
 
@@ -2772,12 +2782,12 @@ fn worker_plan(
     logical: usize,
     ram_gib: Option<u64>,
     asked: Option<usize>,
-    amd: bool,
+    policy: WorkerPolicy,
     avail_phys: Option<u64>,
     in_world: Option<usize>,
     recover: bool,
 ) -> WorkerPlan {
-    let limits = worker_limits(logical, ram_gib, asked, amd);
+    let limits = worker_limits(logical, ram_gib, asked, policy);
     let (steady, initial) = if asked.is_some() { limits } else { fit_to_free_ram(limits, avail_phys) };
     WorkerPlan {
         // Never let reserve threads raise the retirement threshold.
@@ -2789,6 +2799,7 @@ fn worker_plan(
 
 /// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
 /// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
+/// `balanced` opts into half the logical CPUs even on AMD, retaining RAM limits.
 fn worker_count() -> WorkerPlan {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
@@ -2796,7 +2807,15 @@ fn worker_count() -> WorkerPlan {
         .or_else(|_| std::env::var("LARP_PRELOAD_THREADS"))
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
-    let asked = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+    let mode = env_val.as_deref().map(|s| s.trim().to_ascii_lowercase());
+    let policy = if mode.as_deref() == Some("balanced") {
+        WorkerPolicy::Balanced
+    } else if larp_shader::emit::host_is_amd() {
+        WorkerPolicy::Amd
+    } else {
+        WorkerPolicy::Default
+    };
+    let asked = match mode.as_deref() {
         Some("low") => Some((logical / 4).max(1)),
         Some("medium" | "med") => Some((logical / 2).max(2)),
         Some("high") => Some((logical * 3 / 4).clamp(2, 24)),
@@ -2810,7 +2829,7 @@ fn worker_count() -> WorkerPlan {
     let recover = startup_active()
         && std::env::var_os("LARP_PIPELINE_RECOVERY").is_some_and(|v| v == "1")
         && !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).reserves_retired;
-    let plan = worker_plan(logical, ram_gib, asked, larp_shader::emit::host_is_amd(), avail_phys, in_world, recover);
+    let plan = worker_plan(logical, ram_gib, asked, policy, avail_phys, in_world, recover);
     tracing::info!(
         workers = plan.steady, while_held = plan.initial, logical,
         ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),
@@ -3328,10 +3347,10 @@ mod tests {
 
     #[test]
     fn amd_pipeline_exceptions_are_narrow_and_overridable() {
-        assert_eq!(worker_limits(32, Some(128), None, true), (8, 8));
-        assert_eq!(worker_limits(32, Some(128), None, false), (24, 24));
-        assert_eq!(worker_limits(32, Some(16), None, true), (4, 4));
-        assert_eq!(worker_limits(32, Some(128), Some(12), true), (12, 12));
+        assert_eq!(worker_limits(32, Some(128), None, WorkerPolicy::Amd), (8, 8));
+        assert_eq!(worker_limits(32, Some(128), None, WorkerPolicy::Default), (24, 24));
+        assert_eq!(worker_limits(32, Some(16), None, WorkerPolicy::Amd), (4, 4));
+        assert_eq!(worker_limits(32, Some(128), Some(12), WorkerPolicy::Amd), (12, 12));
     }
 
     #[test]
@@ -3796,6 +3815,17 @@ mod tests {
 
 
     #[test]
+    fn balanced_workers_respect_cpu_and_memory_limits() {
+        let limits = |cpu, ram| worker_limits(cpu, Some(ram), None, WorkerPolicy::Balanced);
+        assert_eq!(limits(1, 63), (1, 1));
+        assert_eq!(limits(24, 63), (12, 12));
+        assert_eq!(limits(24, 31), (8, 8));
+        assert_eq!(limits(40, 63), (16, 16));
+        let plan = worker_plan(24, Some(63), None, WorkerPolicy::Balanced, Some(6 * GIB), Some(3), true);
+        assert_eq!(plan, WorkerPlan { steady: 3, initial: 4, spawn: 12 });
+    }
+
+    #[test]
     fn worker_counts_fit_the_free_ram_at_the_start() {
         // Plenty free (or not known): as by CPU and installed RAM.
         assert_eq!(fit_to_free_ram((8, 8), None), (8, 8));
@@ -3821,7 +3851,7 @@ mod tests {
     #[test]
     fn startup_recovery_respects_overrides_and_fitted_retirement() {
         let plan = |asked, in_world, recover| {
-            worker_plan(12, Some(31), asked, false, Some(5 * GIB), in_world, recover)
+            worker_plan(12, Some(31), asked, WorkerPolicy::Default, Some(5 * GIB), in_world, recover)
         };
         assert_eq!(plan(None, None, false), WorkerPlan { steady: 3, initial: 3, spawn: 3 });
         assert_eq!(plan(None, None, true), WorkerPlan { steady: 3, initial: 3, spawn: 8 });
@@ -3834,7 +3864,7 @@ mod tests {
             assert!(!leaves(i, limited.steady, true));
             assert_eq!(leaves(i, limited.steady, false), i >= 2);
         }
-        let amd = worker_plan(32, Some(128), None, true, Some(6 * GIB), None, true);
+        let amd = worker_plan(32, Some(128), None, WorkerPolicy::Amd, Some(6 * GIB), None, true);
         assert_eq!(amd, WorkerPlan { steady: 4, initial: 4, spawn: 8 });
     }
 
