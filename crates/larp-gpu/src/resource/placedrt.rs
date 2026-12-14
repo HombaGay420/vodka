@@ -1,10 +1,9 @@
-//! Opt-in for the excess allocation reported on some NVIDIA drivers (#989).
-//! Adapted from Rudra's LarpCity #4573 (512cfb7a and d063ce6a). Only simple
-//! color targets are tried here. Give each a fresh DEFAULT heap and clear
-//! it on a separate direct queue before exposing it to any title queue.
+//! Isolated D3D12 clear/readback probe for #1533. Private heaps caused
+//! artifacts in gameplay and must not replace committed render targets.
+//! Adapted from Rudra's LarpCity #4573 (512cfb7a and d063ce6a).
 
 use std::mem::ManuallyDrop;
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::Mutex;
 
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -14,20 +13,6 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, Result};
-
-fn requested(value: Option<&str>, nvidia: bool, wine: bool) -> bool {
-    value == Some("1") && nvidia && !wine
-}
-
-pub(super) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let Ok(value) = std::env::var("LARP_COMMITTED_RT_PLACED_TEST") else { return false };
-        let on = requested(Some(&value), larp_shader::emit::host_nvidia(), crate::host::on_wine());
-        tracing::info!(on, "LARP_COMMITTED_RT_PLACED_TEST: private color-target heaps require native NVIDIA and value 1");
-        on
-    })
-}
 
 const FORMATS: [DXGI_FORMAT; 4] = [
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
@@ -107,51 +92,6 @@ fn place(
     Ok((texture, heap))
 }
 
-/// A failed attempt falls through to the caller's original committed
-/// creation. Never wait for another thread with a texture's make lock held.
-pub(super) fn make(
-    device: &ID3D12Device10,
-    plain: &D3D12_RESOURCE_DESC,
-    desc: &D3D12_RESOURCE_DESC1,
-    layout: u32,
-    clear: Option<*const D3D12_CLEAR_VALUE>,
-    casts: &[u32],
-) -> Option<ID3D12Resource> {
-    if !eligible(plain, layout) {
-        return None;
-    }
-    static INIT: Mutex<Option<Result<Init>>> = Mutex::new(None);
-    let mut slot = INIT.try_lock().ok()?;
-    let init = match slot.get_or_insert_with(|| Init::new(device)) {
-        Ok(init) if !init.broken => init,
-        Ok(_) => return None,
-        Err(error) => {
-            static SAID: Once = Once::new();
-            SAID.call_once(|| tracing::warn!(%error, "private render-target queue unavailable, keeping committed targets"));
-            return None;
-        }
-    };
-    let formats: Vec<_> = casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
-    let (texture, heap) = match place(device, plain, desc, layout, clear, &formats) {
-        Ok(pair) => pair,
-        Err(error) => {
-            static SAID: Once = Once::new();
-            SAID.call_once(|| tracing::warn!(%error, ?plain, "private render-target placement failed, trying committed"));
-            return None;
-        }
-    };
-    // Count the heap exactly once, including if an unconfirmed submission
-    // below means we must keep it for the life of the device.
-    crate::hostmem::heap(crate::hostmem::Pool::Textures, &heap);
-    if let Err(error) = init.clear(device, &texture, layout) {
-        tracing::warn!(%error, "private render-target clear failed, keeping committed targets for this run");
-        return None;
-    }
-    static FIRST: Once = Once::new();
-    FIRST.call_once(|| tracing::info!(?plain, "LARP_COMMITTED_RT_PLACED_TEST: first private color-target heap"));
-    Some(texture)
-}
-
 /// The queue, its auto-reset event and the one RTV live with the singleton
 /// host device. On an uncertain submission this also keeps the texture
 /// (and via its private data the heap) alive and never resets the allocator.
@@ -163,7 +103,6 @@ struct Init {
     fence: ID3D12Fence,
     event: HANDLE,
     sent: u64,
-    broken: bool,
     pending: Option<ID3D12Resource>,
 }
 
@@ -193,14 +132,13 @@ impl Init {
                 })?,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                 event: CreateEventW(None, false, false, None)?,
-                sent: 0, broken: false, pending: None,
+                sent: 0, pending: None,
             })
         }
     }
 
     fn clear(&mut self, device: &ID3D12Device10, texture: &ID3D12Resource, layout: u32) -> Result<()> {
         // Any failure, including a failed Close or cast, retires this queue.
-        self.broken = true;
         // SAFETY: the previous list must have completed before any reuse.
         if !completed(unsafe { self.fence.GetCompletedValue() }, self.sent) {
             return Err(E_FAIL.into());
@@ -256,7 +194,6 @@ impl Init {
             }
         }
         self.pending = None;
-        self.broken = false;
         Ok(())
     }
 }
@@ -275,16 +212,6 @@ mod tests {
             Format: format, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
             ..Default::default()
-        }
-    }
-
-    #[test]
-    fn trial_requires_explicit_one_on_native_nvidia() {
-        assert!(requested(Some("1"), true, false));
-        assert!(!requested(Some("1"), true, true));
-        assert!(!requested(Some("1"), false, false));
-        for value in [None, Some(""), Some("0"), Some("true"), Some("2")] {
-            assert!(!requested(value, true, false));
         }
     }
 
@@ -335,12 +262,20 @@ mod tests {
     #[ignore = "requires native NVIDIA D3D12, run separately with --exact"]
     fn private_color_targets_read_back_zero_and_release_their_heaps() {
         let host = crate::host::offline_host().expect("D3D12 device");
-        assert!(requested(Some("1"), larp_shader::emit::host_nvidia(), crate::host::on_wine()));
+        assert!(larp_shader::emit::host_nvidia() && !crate::host::on_wine());
         let device = host.device10().expect("ID3D12Device10");
         let counted = || crate::hostmem::now().pools[crate::hostmem::Pool::Textures as usize][0];
         let before = counted();
-        for format in FORMATS {
-            let d = target(format);
+        // Keep the queue alive even if a fence times out.
+        static INIT: Mutex<Option<Init>> = Mutex::new(None);
+        let mut slot = INIT.lock().unwrap();
+        let init = slot.insert(Init::new(device).expect("private queue"));
+        let mut large = target(DXGI_FORMAT_R8G8B8A8_UNORM);
+        large.Width = 5160;
+        large.Height = 2160;
+        large.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        for d in FORMATS.into_iter().map(target).chain([large]) {
+            let format = d.Format;
             let desc = D3D12_RESOURCE_DESC1 {
                 Dimension: d.Dimension, Width: d.Width, Height: d.Height,
                 DepthOrArraySize: d.DepthOrArraySize, MipLevels: d.MipLevels,
@@ -350,17 +285,27 @@ mod tests {
             // SAFETY: the same description passed to place.
             let expected = heap_bytes(unsafe { device.GetResourceAllocationInfo(0, &[d]) }).unwrap();
             let layout = D3D12_BARRIER_LAYOUT_COPY_SOURCE.0 as u32;
-            let texture = make(device, &d, &desc, layout, None, &[]).expect("private heap and initialized target");
+            assert!(eligible(&d, layout));
+            let (texture, heap) = place(device, &d, &desc, layout, None, &[]).expect("private heap");
+            crate::hostmem::heap(crate::hostmem::Pool::Textures, &heap);
+            drop(heap);
+            init.clear(device, &texture, layout).expect("clear");
             assert_eq!(counted(), before + expected);
-            // All four formats use four bytes per texel, so 64 pixels
-            // fill one 256-byte pitch exactly. Read on the host's queue.
+            // The reported 5160-wide target needs padding after each row.
+            let row = d.Width as u32 * 4;
+            let pitch = row.next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
             let part = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: 0,
-                Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: 64, Height: 32, Depth: 1, RowPitch: 256 },
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: format, Width: d.Width as u32, Height: d.Height, Depth: 1, RowPitch: pitch,
+                },
             };
-            let bytes = host.read_now(&texture, &[(0, part)], 256 * 32).expect("read back cleared color");
-            assert_eq!(bytes.len(), 256 * 32);
-            assert!(bytes.iter().all(|&b| b == 0), "{format:?}");
+            let size = u64::from(pitch) * u64::from(d.Height);
+            let bytes = host.read_now(&texture, &[(0, part)], size).expect("read back cleared color");
+            assert_eq!(bytes.len(), size as usize);
+            for line in bytes.chunks_exact(pitch as usize) {
+                assert!(line[..row as usize].iter().all(|&b| b == 0), "{format:?}");
+            }
             drop(texture);
             assert_eq!(counted(), before);
         }

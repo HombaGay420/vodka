@@ -227,12 +227,6 @@ Optional environment variables for troubleshooting are listed below. Restart the
 
 Scheduling, pipeline retention and long-frame diagnostics incorporate work from [recompdev/Tequila v0.1.0](https://github.com/recompdev/tequila/tree/b1bafc74a939a183e36f98b175cb277c15a50b1f) under the GNU GPL.
 
-### Private color-target heaps
-
-`LARP_COMMITTED_RT_PLACED_TEST=1`
-
-Experimental, off by default. On native Windows with NVIDIA, try a private heap for eligible single-sample, single-mip 2D color targets. Each new target waits for its initial clear, which can add stalls. Look for `first private color-target heap` in the log. Remove the variable and restart to revert. See [#989](https://github.com/skuza-oss/vodka/issues/989#issuecomment-7672181883).
-
 ## Build from source
 
 Install Rust via rustup, Visual Studio Build Tools with the C++ x64 workload and Windows SDK, and an x64 DirectX Shader Compiler. This checkout specifies its Rust toolchain in `rust-toolchain.toml`. Set `DXC` to select a specific compiler. The launcher also needs Node.js 24, pnpm 11 and WebView2. Install NSIS for the Windows installer.

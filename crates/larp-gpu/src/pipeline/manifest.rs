@@ -102,7 +102,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RR_FRESH_FRAMES",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
-    "LARP_COMMITTED_RT_PLACED_TEST",
     "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB",
     "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
     // Resource placement and which thread records the same command lists.
@@ -883,7 +882,6 @@ mod tests {
             "LARP_REPLAY_CAPTURE", "LARP_REPLAY_AFTER", "LARP_REPLAY_LIVE", "LARP_REPLAY_UNPACED",
             "LARP_TABLE_REPLAY_CAPTURE", "LARP_TABLE_REPLAY_AFTER",
             "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND",
-            "LARP_COMMITTED_RT_PLACED_TEST",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
