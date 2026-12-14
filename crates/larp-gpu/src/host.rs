@@ -15898,6 +15898,7 @@ impl Meter {
         let detail = hitch_detail::enabled().map(|t| t.take());
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
+        crate::city_drive::present(now);
         let thresh = hitch_threshold_us();
         let [copies, back] = if thresh != 0 {
             [
