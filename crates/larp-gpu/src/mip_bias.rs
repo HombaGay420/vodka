@@ -151,12 +151,14 @@ enum Verdict {
 
 /// `desc` with `offset` added to its bias, or as it was when it is one of the
 /// kinds kept.
-fn apply(mut desc: D3D12_SAMPLER_DESC, offset: f32) -> (D3D12_SAMPLER_DESC, Verdict) {
+fn apply(mode: Mode, mut desc: D3D12_SAMPLER_DESC, offset: f32) -> (D3D12_SAMPLER_DESC, Verdict) {
     let filter = desc.Filter.0;
     let reduction = (filter >> 7) & 3;
     // The title uses both NEVER and ALWAYS on ordinary filtered samplers.
     // Actual comparison filters stay excluded regardless of their function.
-    let plain = matches!(desc.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER | D3D12_COMPARISON_FUNC_ALWAYS);
+    // Keep the existing manual and Auto policies unchanged.
+    let plain = desc.ComparisonFunc == D3D12_COMPARISON_FUNC_NEVER
+        || (mode == Mode::AutoSoft && desc.ComparisonFunc == D3D12_COMPARISON_FUNC_ALWAYS);
     let verdict = if reduction == 1 || !plain {
         Verdict::Comparison
     } else if reduction != 0 {
@@ -242,7 +244,7 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
         return desc;
     }
     let (ratio, bias) = unpack_scale(mode, SCALE.load(Relaxed));
-    let (out, verdict) = apply(desc, bias);
+    let (out, verdict) = apply(mode, desc, bias);
     if SUMMARISED.load(Relaxed) {
         return out;
     }
@@ -316,28 +318,28 @@ mod tests {
     #[test]
     fn the_offset_adds_to_the_titles_bias_and_clamps() {
         let own = desc(|w| w[11] = (-0.5f32).to_bits());
-        let (d, v) = apply(own, -1.5);
+        let (d, v) = apply(Mode::AutoSoft, own, -1.5);
         assert_eq!((d.MipLODBias, v), (-2.0, Verdict::Changed));
         // Everything else is as it was.
         let mut back = d;
         back.MipLODBias = own.MipLODBias;
         assert_eq!(format!("{back:?}"), format!("{own:?}"));
-        let (d, _) = apply(own, -100.0);
+        let (d, _) = apply(Mode::AutoSoft, own, -100.0);
         assert_eq!(d.MipLODBias, D3D12_MIP_LOD_BIAS_MIN);
-        let (d, _) = apply(own, 100.0);
+        let (d, _) = apply(Mode::AutoSoft, own, 100.0);
         assert_eq!(d.MipLODBias, D3D12_MIP_LOD_BIAS_MAX);
-        let (d, v) = apply(own, 0.0);
+        let (d, v) = apply(Mode::AutoSoft, own, 0.0);
         assert_eq!((d.MipLODBias, v), (-0.5, Verdict::Same));
         // A bias already at the end the offset pushes towards stays.
         let at_min = desc(|w| w[11] = (-16.0f32).to_bits());
-        assert_eq!(apply(at_min, -1.0).1, Verdict::Same);
+        assert_eq!(apply(Mode::AutoSoft, at_min, -1.0).1, Verdict::Same);
     }
 
     #[test]
     fn the_kinds_kept_keep_the_titles_bias() {
         let bias = 0.25f32.to_bits();
         let kept = |d: D3D12_SAMPLER_DESC, why: Verdict| {
-            let (out, v) = apply(d, -2.0);
+            let (out, v) = apply(Mode::AutoSoft, d, -2.0);
             assert_eq!(v, why);
             assert_eq!(out.MipLODBias, 0.25);
         };
@@ -348,18 +350,21 @@ mod tests {
         kept(desc(|w| (w[11], w[9], w[10]) = (bias, 3.0f32.to_bits(), 3.0f32.to_bits())), Verdict::FlatLod);
         kept(desc(|w| (w[11], w[1], w[2]) = (bias, 0, 0)), Verdict::Point);
         // Point magnification alone, or anisotropic, are biased.
-        assert_eq!(apply(desc(|w| (w[11], w[1], w[2]) = (bias, 0, 1)), -2.0).1, Verdict::Changed);
-        assert_eq!(apply(desc(|w| (w[11], w[1], w[2], w[13]) = (bias, 3, 3, 8)), -2.0).1, Verdict::Changed);
+        assert_eq!(apply(Mode::AutoSoft, desc(|w| (w[11], w[1], w[2]) = (bias, 0, 1)), -2.0).1, Verdict::Changed);
+        assert_eq!(apply(Mode::AutoSoft, desc(|w| (w[11], w[1], w[2], w[13]) = (bias, 3, 3, 8)), -2.0).1, Verdict::Changed);
     }
 
     #[test]
     fn always_is_plain_unless_the_filter_itself_compares() {
         let mut sampler = desc(|w| w[16] = 8);
-        assert_eq!(apply(sampler, -0.5).0.MipLODBias, -0.5);
+        assert_eq!(apply(Mode::AutoSoft, sampler, -0.5).0.MipLODBias, -0.5);
+        for mode in [Mode::Auto, Mode::Offset(-0.5)] {
+            assert_eq!(apply(mode, sampler, -0.5).1, Verdict::Comparison);
+        }
         sampler.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR;
-        assert_eq!(apply(sampler, -0.5).1, Verdict::Comparison);
+        assert_eq!(apply(Mode::AutoSoft, sampler, -0.5).1, Verdict::Comparison);
         sampler.Filter = D3D12_FILTER_COMPARISON_ANISOTROPIC;
-        assert_eq!(apply(sampler, -0.5).1, Verdict::Comparison);
+        assert_eq!(apply(Mode::AutoSoft, sampler, -0.5).1, Verdict::Comparison);
     }
 
     /// Off (the default) hands the description back as it came.
