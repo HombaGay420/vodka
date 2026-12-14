@@ -685,23 +685,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn card_heap_summary_separates_spares_from_space_in_live_heaps() {
-        for kind in [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTilesFixed] {
-            assert_eq!(CARD_KINDS.contains(&kind), kind.on_card());
-        }
-        let mut space = CardHeapSpace::default();
-        space.observe(HEAP, 0);
-        space.observe(SMALL_CARD_HEAP, SMALL_CARD_HEAP - STEP);
-        space.observe(FIXED_TILE_HEAP, FIXED_TILE_HEAP - STEP);
-        assert_eq!(space.empty, 0);
-        assert_eq!(space.free_in_live, SMALL_CARD_HEAP + FIXED_TILE_HEAP - 2 * STEP);
-        space.observe(SMALL_CARD_HEAP, SMALL_CARD_HEAP);
-        space.observe(FIXED_TILE_HEAP, FIXED_TILE_HEAP);
-        assert_eq!(space.empty, SMALL_CARD_HEAP + FIXED_TILE_HEAP);
-        assert_eq!(space.free_in_live, SMALL_CARD_HEAP + FIXED_TILE_HEAP - 2 * STEP);
-    }
-
-    #[test]
     fn heap_names_distinguish_kinds_and_reused_slots() {
         let mut generations = std::collections::HashSet::new();
         for (kind, label, size) in [
@@ -806,6 +789,23 @@ mod tests {
         assert_eq!(upload_spares(false, None, Some([0, 0, 100, 76]), 1), 0);
         assert_eq!(upload_spares(false, None, Some([0, 0, 100, 75]), 1), UPLOAD_LIMIT);
         assert_eq!(upload_spares(false, None, Some([0, 0, 0, 76]), 1), UPLOAD_LIMIT);
+    }
+
+    #[test]
+    fn card_heap_summary_separates_spares_from_space_in_live_heaps() {
+        for kind in [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTilesFixed] {
+            assert_eq!(CARD_KINDS.contains(&kind), kind.on_card());
+        }
+        let mut space = CardHeapSpace::default();
+        space.observe(HEAP, 0);
+        space.observe(SMALL_CARD_HEAP, SMALL_CARD_HEAP - STEP);
+        space.observe(FIXED_TILE_HEAP, FIXED_TILE_HEAP - STEP);
+        assert_eq!(space.empty, 0);
+        assert_eq!(space.free_in_live, SMALL_CARD_HEAP + FIXED_TILE_HEAP - 2 * STEP);
+        space.observe(SMALL_CARD_HEAP, SMALL_CARD_HEAP);
+        space.observe(FIXED_TILE_HEAP, FIXED_TILE_HEAP);
+        assert_eq!(space.empty, SMALL_CARD_HEAP + FIXED_TILE_HEAP);
+        assert_eq!(space.free_in_live, SMALL_CARD_HEAP + FIXED_TILE_HEAP - 2 * STEP);
     }
 
     #[test]
