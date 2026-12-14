@@ -63,6 +63,8 @@
 //!
 //! Sharing is for a card that has no room for a host copy each
 //! (`crate::cardmem::share_pool`); with room, nothing here is used.
+//! Even when sharing, the previous scene colour sampled by water gets
+//! disjoint memory by default where the budget permits ([`AliasPolicy`]).
 //!
 //! Lock order: [`STATE`] is taken under a texture's own lock
 //! (`crate::resource` `hosted`); a buffer's copy asks for its place with no
@@ -557,6 +559,122 @@ enum Why {
     NoHeap,
 }
 
+/// Adapted from ka1qux/clancy-larp adae0edb. Even a whole-page overlap
+/// can destroy the previous frame's R11G11B10 scene colour. Keep the
+/// format separate on both packers, without disabling sharing globally.
+/// The existing byte and HDR limits can only restrict sharing further.
+#[derive(Clone, Debug)]
+struct AliasPolicy {
+    own: Vec<i32>,
+    whole: Vec<i32>,
+    min: f64,
+    automatic: bool,
+}
+
+impl AliasPolicy {
+    fn new(own: Option<&str>, whole: Option<&str>, min: Option<&str>) -> Self {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+        let formats = |text: &str| {
+            text.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|v| v.parse::<i32>().ok()).collect()
+        };
+        Self {
+            // Explicitly empty disables just this rule, leaving the older safeguards intact.
+            own: own.map_or_else(|| vec![DXGI_FORMAT_R11G11B10_FLOAT.0], formats),
+            whole: whole.map_or_else(Vec::new, formats),
+            // VODKA already gives each member its own memory on roomy cards.
+            // Do not raise the global overlap threshold on tight budgets.
+            min: min.and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0),
+            automatic: own.is_none(),
+        }
+    }
+
+    fn current() -> &'static Self {
+        static POLICY: std::sync::LazyLock<AliasPolicy> = std::sync::LazyLock::new(|| {
+            AliasPolicy::new(
+                std::env::var("LARP_ALIAS_OWN").ok().as_deref(),
+                std::env::var("LARP_ALIAS_WHOLE").ok().as_deref(),
+                std::env::var("LARP_ALIAS_SHARE_MIN").ok().as_deref(),
+            )
+        });
+        &POLICY
+    }
+
+    /// Count distinct shared guest pages against the smaller member's
+    /// original page count. The tile packer also indexes pages directly,
+    /// so denying a pair in the matrix alone would not keep it apart.
+    fn sharing(
+        &self,
+        formats: &[i32],
+        pages: &mut [Vec<[usize; 2]>],
+        by_page: &HashMap<[usize; 2], Vec<usize>>,
+        tiled: bool,
+    ) -> Vec<Vec<bool>> {
+        let n = pages.len();
+        let mut shares = vec![vec![false; n]; n];
+        let own: Vec<_> = formats.iter().map(|f| self.own.contains(f)).collect();
+        if self.min == 0.0 && self.whole.is_empty() {
+            // Usual path. Preserve the original page walk without
+            // calculating fractions or looking up each member's pages.
+            for there in by_page.values() {
+                for &i in there {
+                    if own[i] {
+                        if tiled {
+                            pages[i].clear();
+                        }
+                    } else {
+                        for &j in there {
+                            shares[i][j] = i != j && !own[j];
+                        }
+                    }
+                }
+            }
+            return shares;
+        }
+        let whole: Vec<_> = formats.iter().map(|f| self.whole.contains(f)).collect();
+        let mut detach = own.clone();
+        let mut counts = vec![0usize; n];
+        for i in 0..n {
+            if own[i] {
+                continue;
+            }
+            counts.fill(0);
+            for page in &pages[i] {
+                for &j in &by_page[page] {
+                    counts[j] += 1;
+                }
+            }
+            for j in i + 1..n {
+                if own[j] || counts[j] == 0 {
+                    continue;
+                }
+                let smaller = if pages[i].len() <= pages[j].len() { i } else { j };
+                let fraction = counts[j] as f64 / pages[smaller].len() as f64;
+                let min = if whole[i] || whole[j] { 1.0 } else { self.min };
+                if fraction >= min {
+                    shares[i][j] = true;
+                    shares[j][i] = true;
+                } else {
+                    detach[smaller] = true;
+                }
+            }
+        }
+        if tiled {
+            for (indices, detach) in pages.iter_mut().zip(detach) {
+                if detach {
+                    indices.clear();
+                }
+            }
+        }
+        shares
+    }
+
+    fn fits(&self, memory: Option<crate::cardmem::Figures>, bytes: u64) -> bool {
+        !self.automatic || memory.is_some_and(|f| {
+            bytes <= f.target().saturating_sub(f.used).saturating_sub(f.reserve())
+        })
+    }
+}
+
 /// Which heap a resource of `desc` goes in on a host whose heaps hold one
 /// kind: targets, other textures, buffers.
 fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
@@ -592,6 +710,27 @@ fn waiting_for_pool_state_revalidates_only_a_changed_placement() {
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
+    let policy = AliasPolicy::current();
+    match try_layout(members, range, placement, policy) {
+        Err(Why::NoHeap) if policy.automatic
+            && members.range(range.0..range.1).any(|(_, m)| policy.own.contains(&m.desc.Format.0)) =>
+        {
+            // Retry before publishing any places. Never fall straight to
+            // a committed allocation for *every* member on an 8 GiB card.
+            tracing::warn!("alias pool: retrying without automatic R11G11B10 isolation");
+            let fallback = AliasPolicy { own: Vec::new(), automatic: false, ..policy.clone() };
+            try_layout(members, range, placement, &fallback)
+        }
+        result => result,
+    }
+}
+
+fn try_layout(
+    members: &BTreeMap<usize, Member>,
+    range: (usize, usize),
+    placement: u64,
+    policy: &AliasPolicy,
+) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
     // (The pages come in address order.)
@@ -602,8 +741,6 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     struct One {
         address: usize,
         desc: D3D12_RESOURCE_DESC,
-        /// A packed-float target kept whole and disjoint for the shoreline trial.
-        private: bool,
         size: u64,
         alignment: u64,
         heap: usize,
@@ -628,11 +765,6 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     // (Measured on Windows NVIDIA only: AMD and Wine keep the placed layout
     // until they are tried, CONTRIBUTING.md Rule 2.)
     let tiled = alias_tiled() && one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && !host.is_amd() && !crate::host::on_wine();
-    // #1067 (defaultcero-arch), #1471. Keep sharing for the rest of the
-    // pool. The extra space for these targets can matter on small cards.
-    static ISOLATE_R11: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var("LARP_ALIAS_ISOLATE_R11").as_deref() == Ok("1"));
-    let isolate_r11 = *ISOLATE_R11;
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     // Each member's pages, in address order, each once.
@@ -648,7 +780,6 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         if its.is_empty() {
             continue;
         }
-        let private = isolate_r11 && packed_float_target(&m.desc);
         let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
             (m.desc.Width.next_multiple_of(PAGE as u64), PAGE as u64)
         } else {
@@ -660,7 +791,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             // What it takes made castable, where the host says: no less
             // than that; and laid out in tiles, where tiles are used.
             let castable = castable_info(host, &m.desc, &m.casts);
-            let in_tiles = (tiled && !private).then(|| tiled_size(host, &m.desc)).flatten();
+            let in_tiles = tiled.then(|| tiled_size(host, &m.desc)).flatten();
             (
                 info.SizeInBytes.max(castable.map_or(0, |c| c.0)).max(in_tiles.unwrap_or(0)),
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
@@ -679,7 +810,6 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         ones.push(One {
             address,
             desc: m.desc,
-            private,
             size,
             alignment,
             heap: if one_heap { 0 } else { kind(&m.desc) },
@@ -687,24 +817,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             spans,
         });
     }
-    let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
-    for there in by_page.values() {
-        for &i in there {
-            for &j in there {
-                shares[i][j] = i != j;
-            }
-        }
-    }
-    if isolate_r11 {
-        let mut targets = 0usize;
-        let mut target_bytes = 0u64;
-        for (i, one) in ones.iter().enumerate().filter(|(_, o)| o.private) {
-            keep_disjoint(i, &mut pages_of, &mut shares);
-            targets += 1;
-            target_bytes += one.size;
-        }
-        tracing::info!(targets, target_bytes, tiled, "LARP_ALIAS_ISOLATE_R11: planning disjoint packed-float targets");
-    }
+    let formats: Vec<_> = ones.iter().map(|o| o.desc.Format.0).collect();
+    let mut shares = policy.sharing(&formats, &mut pages_of, &by_page, tiled);
     // Issue #215 / larpcity #1816 (hasmangreg, ivorycrayon): two alias-pool members
     // that share a console physical page usually overlap on only part of their bytes,
     // and the title reads retained bytes from the non-overlapping part even across an
@@ -791,8 +905,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         let whole: Vec<bool> = ones
             .iter()
             .map(|o| {
-                o.private
-                    || (o.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0
+                (o.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0
                     || (o.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && tier < D3D12_TILED_RESOURCES_TIER_3.0)
             })
             .collect();
@@ -857,14 +970,27 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     } else {
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
-    let mut heaps: Vec<ID3D12Heap> = Vec::new();
-    let mut held = 0u64;
-    for (n, there) in placed.iter().enumerate() {
+    let heap_size = |there: &[(u64, u64, usize)]| {
         let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
         let alignment =
             there.iter().map(|p| ones.get(p.2).map_or(PAGE as u64, |o| o.alignment)).max().unwrap_or(PAGE as u64);
+        (top.next_multiple_of(alignment), alignment)
+    };
+    let protected_bytes = ones.iter().filter(|o| policy.own.contains(&o.desc.Format.0)).map(|o| o.size).sum::<u64>();
+    if protected_bytes != 0 && policy.automatic {
+        let bytes = placed.iter().map(|there| heap_size(there).0).sum::<u64>();
+        let memory = crate::cardmem::fresh_figures();
+        if !policy.fits(memory, bytes) {
+            tracing::info!(bytes, ?memory, "alias pool: isolated layout cannot confirm streaming headroom");
+            return Err(Why::NoHeap);
+        }
+    }
+    let mut heaps: Vec<ID3D12Heap> = Vec::new();
+    let mut held = 0u64;
+    for (n, there) in placed.iter().enumerate() {
+        let (size, alignment) = heap_size(there);
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: top.next_multiple_of(alignment),
+            SizeInBytes: size,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: alignment,
             Flags: flags[n],
@@ -876,7 +1002,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             tracing::warn!(
                 error = ?made.err(),
                 bytes = desc.SizeInBytes,
-                "alias pool: no heap for its host copies: each gets memory of its own"
+                "alias pool: could not allocate the shared heap"
             );
             return Err(Why::NoHeap);
         };
@@ -908,6 +1034,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     LAST[2].store(held, Relaxed);
     // Once a layout (a few a run): at info, as the card memory summary.
     tracing::info!(
+        own_formats = ?policy.own, whole_formats = ?policy.whole, minimum = policy.min, protected_bytes,
         "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
          own each, {} MB in {} heap(s) of {} (the title's pages: {} MB), members overlapping only where the title has \
          them share a page",
@@ -1179,42 +1306,24 @@ fn alias_overlap_limit() -> bool {
     })
 }
 
-/// Clear both ways a peer can land on this member's memory. The placed
-/// packer and surplus tiles consult the sharing matrix in either order.
-/// Whole members can also inherit peers directly through their guest pages.
-fn keep_disjoint(i: usize, pages_of: &mut [Vec<[usize; 2]>], shares: &mut [Vec<bool>]) {
-    pages_of[i].clear();
-    shares[i].fill(false);
-    for row in shares {
-        row[i] = false;
-    }
-}
-
-fn packed_float_target(d: &D3D12_RESOURCE_DESC) -> bool {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    };
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
-    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && d.Format == DXGI_FORMAT_R11G11B10_FLOAT
-        && d.Flags == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-}
-
 /// Quick format/dimension/flag check for the shoreline RGBA32F UAV and
 /// R11G11B10_FLOAT RT+UAV pair (PR #443, rison1337; issues #295 / #322).
 fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     };
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
     let (storage, target) = match (a.Format, b.Format) {
-        (DXGI_FORMAT_R32G32B32A32_FLOAT, _) => (a, b),
-        (_, DXGI_FORMAT_R32G32B32A32_FLOAT) => (b, a),
+        (DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT) => (a, b),
+        (DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT) => (b, a),
         _ => return false,
     };
     storage.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && target.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && storage.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
-        && packed_float_target(target)
+        && target.Flags == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
 }
 
 /// The shoreline pass writes an RGBA32F UAV (691c456b95e4519f) and later
@@ -1273,6 +1382,105 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
         (common.min(bytes) as u128 * size as u128 / bytes.max(1) as u128) as u64
     };
     scaled(bytes_a, size_a).min(scaled(bytes_b, size_b))
+}
+
+#[cfg(test)]
+mod alias_policy_tests {
+    use super::*;
+    use crate::cardmem::Figures;
+
+    fn fixture(policy: AliasPolicy, tiled: bool) -> (Vec<Vec<[usize; 2]>>, Vec<Vec<bool>>) {
+        // The first two share all their pages. The third shares only
+        // one, and the last is disjoint from all the others.
+        let mut pages = vec![
+            vec![[0, 1], [0, 2]],
+            vec![[0, 1], [0, 2]],
+            vec![[0, 2], [0, 3]],
+            vec![[1, 2]],
+        ];
+        let mut by_page = HashMap::new();
+        for (i, here) in pages.iter().enumerate() {
+            for &page in here {
+                by_page.entry(page).or_insert_with(Vec::new).push(i);
+            }
+        }
+        let shares = policy.sharing(&[26, 10, 28, 28], &mut pages, &by_page, tiled);
+        (pages, shares)
+    }
+
+    #[test]
+    fn water_copy_is_disjoint_in_placed_and_tiled_layouts() {
+        let policy = AliasPolicy::new(None, None, None);
+        assert_eq!(policy.own, [26]);
+        assert!(policy.automatic);
+        let p = PAGE as u64;
+        let (_, placed) = fixture(policy.clone(), false);
+        assert!(placed[0].iter().all(|&v| !v));
+        assert!(placed.iter().all(|row| !row[0]));
+        assert!(placed[1][2] && placed[2][1]);
+        let sizes = [(2 * p, p), (2 * p, p), (2 * p, p), (p, p)];
+        let packed: Vec<_> = sizes.iter().enumerate().map(|(address, &(size, alignment))| {
+            Packed { size, alignment, heap: 0, address }
+        }).collect();
+        let (offsets, _) = pack(&packed, &placed, 1);
+        assert_eq!(offsets, [0, 2 * p, 2 * p, 4 * p]);
+        let (pages, tiled) = fixture(policy, true);
+        assert_eq!(tiled, placed);
+        for whole in [[false; 4], [false, true, false, false], [true, false, false, false]] {
+            let (offsets, maps, _) = tile_layout(&sizes, &whole, &pages, &tiled);
+            let tiles = |i: usize| {
+                maps[i].clone().unwrap_or_else(|| {
+                    let from = (offsets[i] / p) as u32;
+                    (from..from + (sizes[i].0 / p) as u32).collect()
+                })
+            };
+            let water = tiles(0);
+            for i in 1..4 {
+                assert!(tiles(i).iter().all(|t| !water.contains(t)));
+            }
+        }
+    }
+
+    #[test]
+    fn empty_own_restores_sharing_and_explicit_lists_override_the_default() {
+        let (pages, baseline) = fixture(AliasPolicy::new(Some(""), None, None), true);
+        assert!(pages.iter().all(|p| !p.is_empty()));
+        assert!(baseline[0][1] && baseline[0][2] && baseline[1][2]);
+        assert!(baseline[3].iter().all(|&v| !v));
+        let policy = AliasPolicy::new(Some("10, 28  invalid"), Some("26"), None);
+        assert_eq!(policy.own, [10, 28]);
+        let (_, shares) = fixture(policy, true);
+        assert!(shares.iter().flatten().all(|&v| !v));
+        let (_, forced) = fixture(AliasPolicy::new(Some("26"), Some("26"), Some("0")), true);
+        assert!(!forced[0][1] && forced[1][2]);
+    }
+
+    #[test]
+    fn whole_and_fraction_thresholds_use_the_original_guest_page_counts() {
+        let (pages, shares) = fixture(AliasPolicy::new(Some(""), Some("26"), None), true);
+        assert!(shares[0][1] && !shares[0][2] && shares[1][2]);
+        assert!(pages[0].is_empty() || pages[2].is_empty());
+        for (setting, partial) in [("0.5", true), ("0.51", false), ("2", false), ("-1", true), ("NaN", true)] {
+            let (_, shares) = fixture(AliasPolicy::new(Some(""), None, Some(setting)), true);
+            assert!(shares[0][1]);
+            assert_eq!(shares[0][2], partial);
+            assert_eq!(shares[1][2], partial);
+            assert!(shares[3].iter().all(|&v| !v));
+        }
+    }
+
+    #[test]
+    fn automatic_isolation_keeps_streaming_reserve_on_an_eight_gib_card() {
+        let auto = AliasPolicy::new(None, None, None);
+        let memory = Figures { system: 8 << 30, budget: 7 << 30, used: 5 << 30 };
+        let room = memory.target() - memory.used - memory.reserve();
+        assert!(auto.fits(Some(memory), room));
+        assert!(!auto.fits(Some(memory), room + 1));
+        assert!(!auto.fits(Some(Figures { used: 8 << 30, ..memory }), 1));
+        assert!(!auto.fits(None, 1));
+        let forced = AliasPolicy::new(Some("26"), None, None);
+        assert!(forced.fits(None, 1));
+    }
 }
 
 #[cfg(test)]
@@ -1377,60 +1585,7 @@ mod reset_tests {
 
 #[cfg(test)]
 mod overlap_tests {
-    use super::{
-        allowed_overlap, incompatible_float_alias, incompatible_tiled_2d_pair, keep_disjoint, pack,
-        packed_float_target, tile_layout, Packed, PAGE,
-    };
-
-    #[test]
-    fn shoreline_trial_selects_only_packed_float_2d_targets_with_uav() {
-        use windows::Win32::Graphics::Direct3D12::*;
-        use windows::Win32::Graphics::Dxgi::Common::*;
-        let target = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Format: DXGI_FORMAT_R11G11B10_FLOAT,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
-        assert!(packed_float_target(&target));
-        for other in [
-            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..target },
-            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16G16B16A16_FLOAT, ..target },
-            D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..target },
-            D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..target },
-            D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..target },
-        ] {
-            assert!(!packed_float_target(&other));
-        }
-    }
-
-    #[test]
-    fn private_target_keeps_its_own_range_in_both_packers_while_peers_still_share() {
-        let p = PAGE as u64;
-        // All three share the same two guest pages. On the host, the two
-        // ordinary members also have a third tile each to pack.
-        let mut pages = vec![vec![[0, 0], [0, 1]]; 3];
-        let mut shares = vec![vec![false, true, true], vec![true, false, true], vec![true, true, false]];
-        keep_disjoint(1, &mut pages, &mut shares);
-        assert!(pages[1].is_empty());
-        assert!(shares[1].iter().all(|&s| !s));
-        assert!(shares.iter().all(|row| !row[1]));
-        let sizes = [(3 * p, p), (2 * p, p), (3 * p, p)];
-        let (offsets, maps, top) = tile_layout(&sizes, &[false, true, false], &pages, &shares);
-        assert_eq!(top, 5);
-        assert!(maps[1].is_none());
-        assert_eq!(maps[0], maps[2]);
-        let start = offsets[1] / p;
-        let shared = maps[0].as_ref().unwrap();
-        assert_eq!(shared.len(), 3);
-        assert!(shared.iter().all(|&t| !(start..start + 2).contains(&(t as u64))));
-
-        let members: Vec<Packed> = sizes.iter().enumerate()
-            .map(|(address, &(size, alignment))| Packed { size, alignment, heap: 0, address })
-            .collect();
-        let (offsets, _) = pack(&members, &shares, 1);
-        assert_eq!(offsets, [0, 3 * p, 0]);
-    }
+    use super::{allowed_overlap, incompatible_float_alias, incompatible_tiled_2d_pair, tile_layout, PAGE};
 
     #[test]
     fn shoreline_float_views_cannot_share_a_partial_allocation() {
