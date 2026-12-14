@@ -1,6 +1,6 @@
 //! Capture only the interval between confirmed vehicle movement and arrival.
 use std::sync::{
-    Mutex,
+    Mutex, MutexGuard, PoisonError,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Instant;
@@ -8,9 +8,13 @@ use std::time::Instant;
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static TIMES: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
 
+fn timestamps() -> MutexGuard<'static, Vec<Instant>> {
+    TIMES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub(crate) fn present(now: Instant) {
     if ACTIVE.load(Ordering::Relaxed) {
-        let mut times = TIMES.lock().unwrap();
+        let mut times = timestamps();
         if ACTIVE.load(Ordering::Relaxed) {
             times.push(now);
         }
@@ -19,13 +23,13 @@ pub(crate) fn present(now: Instant) {
 
 // Plugin callbacks run on the title script thread; never perform native calls on the renderer.
 extern "C" fn moving() {
-    TIMES.lock().unwrap().clear();
+    timestamps().clear();
     ACTIVE.store(true, Ordering::Release);
 }
 
 extern "C" fn finished(arrived: i32) -> i32 {
     ACTIVE.store(false, Ordering::Release);
-    let times = std::mem::take(&mut *TIMES.lock().unwrap());
+    let times = std::mem::take(&mut *timestamps());
     if arrived == 0 || times.len() < 2 {
         return 0;
     }
@@ -90,16 +94,24 @@ pub fn request() -> Result<(), &'static str> {
 mod tests {
     use super::*;
     #[test]
-    fn cancelled_drives_discard_only_the_active_interval() {
+    fn cancelled_drives_discard_only_the_active_interval_even_after_poisoning() {
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _guard = timestamps();
+                panic!("simulate a poisoned timestamp buffer");
+            })
+            .is_err()
+        );
+        assert!(TIMES.is_poisoned());
         let now = Instant::now();
         present(now);
-        assert!(TIMES.lock().unwrap().is_empty());
+        assert!(timestamps().is_empty());
         moving();
         present(now);
         present(now + std::time::Duration::from_millis(16));
-        assert_eq!(TIMES.lock().unwrap().len(), 2);
+        assert_eq!(timestamps().len(), 2);
         assert_eq!(finished(0), 0);
         present(now);
-        assert!(TIMES.lock().unwrap().is_empty());
+        assert!(timestamps().is_empty());
     }
 }

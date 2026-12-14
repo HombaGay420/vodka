@@ -1,4 +1,4 @@
-// Optional ViceHook script for the Ocean Beach benchmark. See docs/city-benchmark.md.
+// Optional ViceHook script for the Ocean Beach benchmark. See docs/city-drive.md.
 #include <windows.h>
 #include <cmath>
 #include <mutex>
