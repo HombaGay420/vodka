@@ -23,6 +23,15 @@ const NO_NGX: &str = "The NVIDIA NGX core is unavailable";
 const NOT_LOCAL: &str = "Use absolute local NGX model folders without redirects";
 const UNVERIFIED: &str = "Cannot verify all local copies of nvngx_dlssnr.dll";
 
+/// Logs which check could not complete before returning [`UNVERIFIED`]
+/// (#2339). The overlay keeps the short message; the log names the step and
+/// the Windows error, never a path.
+fn unverified(step: &'static str, error: Option<std::io::Error>) -> &'static str {
+    let error = error.map_or_else(|| "none".to_owned(), |e| e.to_string());
+    tracing::warn!(step, %error, "DLSS neural rendering: cannot verify a local nvngx_dlssnr.dll copy");
+    UNVERIFIED
+}
+
 const BAD_HASH: &str = "Invalid openNR DLL. Reinstall via Get Runtimes";
 pub(super) const UPDATE: &str = "Update the NVIDIA driver to 610.88 or newer";
 pub(super) const OUT_OF_DATE: u32 = 0xBAD0_000C;
@@ -139,9 +148,19 @@ fn open_component(path: &Path, directory: bool) -> Result<Option<File>, &'static
     let file = match options.open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(UNVERIFIED),
+        Err(e) => {
+            // Tell a locked drive root apart from a folder or the DLL itself.
+            let step = match (directory, path.parent().is_none()) {
+                (false, _) => "open runtime file",
+                (true, true) => "open drive root",
+                (true, false) => "open folder",
+            };
+            return Err(unverified(step, Some(e)));
+        }
     };
-    let metadata = file.metadata().map_err(|_| UNVERIFIED)?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| unverified("read attributes", Some(e)))?;
     check_component(metadata.file_attributes(), metadata.is_dir(), directory)?;
     Ok(Some(file))
 }
@@ -163,7 +182,10 @@ fn resolved_path(file: &File) -> Result<PathBuf, &'static str> {
         )
     } as usize;
     if n == 0 || n >= path.len() {
-        return Err(UNVERIFIED);
+        return Err(unverified(
+            "resolve final path",
+            Some(std::io::Error::last_os_error()),
+        ));
     }
     Ok(std::ffi::OsString::from_wide(&path[..n]).into())
 }
@@ -189,7 +211,13 @@ fn file_id(file: &File) -> Result<[u64; 3], &'static str> {
             size_of_val(&id) as u32,
         )
     };
-    (ok != 0).then_some(id).ok_or(UNVERIFIED)
+    if ok == 0 {
+        return Err(unverified(
+            "read file id",
+            Some(std::io::Error::last_os_error()),
+        ));
+    }
+    Ok(id)
 }
 
 fn same_location(path: &Path, resolved: &Path) -> bool {
@@ -244,9 +272,10 @@ fn verify_copy(dir: &Path) -> Result<Option<LocalCopy>, &'static str> {
 
 impl LocalCopy {
     fn recheck(&self, path: &Path) -> Result<(), &'static str> {
-        let verified = open_component(path, false)?.ok_or(UNVERIFIED)?;
+        let verified = open_component(path, false)?
+            .ok_or_else(|| unverified("reopen runtime file: missing", None))?;
         if file_id(&verified)? != file_id(&self.model)? {
-            return Err(UNVERIFIED);
+            return Err(unverified("runtime file replaced after check", None));
         }
         Ok(())
     }
@@ -262,7 +291,7 @@ fn compatibility(program: &Path) -> Result<Compatibility, &'static str> {
     let dir = program.join("dlss-nr-compat");
     let copy = local_copy(&dir)?.ok_or(MISSING)?;
     // Hash the pinned file itself. Never reopen by name to read the bytes.
-    let hash = digest::sha256(&copy.model).ok_or(UNVERIFIED)?;
+    let hash = digest::sha256(&copy.model).ok_or_else(|| unverified("hash openNR file", None))?;
     if !digest::allowed(&hash) {
         return Err(BAD_HASH);
     }
