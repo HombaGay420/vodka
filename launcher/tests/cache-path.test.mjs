@@ -326,7 +326,7 @@ test('missing Agility SDK offers repair for the selected runner only', async () 
   for (const kind of ['play', 'shaders']) {
     const s = fixture()
     s.config.paths.larpExe = 'D:/other/vodka.exe'
-    s.invoke = async () => { throw 'missing-agility-core' }
+    s.invoke = async () => { throw 'missing-agility-core: D3D12Core.dll is missing or empty' }
     s.setNotice = (message, error, actions) => { s.notice = { message, error, actions } }
     await s.launchProcess(kind)
     assert.match(s.notice.message, /D3D12Core[.]dll/)
