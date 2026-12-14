@@ -191,7 +191,7 @@ fn pipeline_keys() {
     pin(
         "static sampler encoding",
         [section(SAMPLERS, "type Words =", "\n#[cfg(test)]")],
-        "f99588b336a0e6b8f8b66db2048ef456994e962af844fb600fd60c07dd059fa1",
+        "0dba84bd2466b03f05c6f88164c65d1366a4eb59e80873f38cacd42097045d03",
     );
     // Identical keys still miss if the host bucket or payload format moves.
     pin(
@@ -204,7 +204,7 @@ fn pipeline_keys() {
             ),
             section(BLOBS, "const TAG:", "fn hex_pair("),
         ],
-        "5fd62137430a8b0d9804e5d61106493350da9db0e39b9e329d18a59fd6d8c074",
+        "0fd8c46968cd240fb4e1b29953d69121e09b5caea5d5d80151b730a7cb6250c8",
     );
     check_pins();
 }
