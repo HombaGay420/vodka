@@ -143,6 +143,7 @@ struct CloseHold {
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
+    mouse_down: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
     cursor: [usize; PAGE_COUNT],
@@ -338,6 +339,20 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     }
     let now = Instant::now();
     let mut act = pressed;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    // Read the held bit only, without consuming another handler's press latch.
+    let down = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } < 0;
+    let previously_down = std::mem::replace(&mut s.menu.mouse_down, down);
+    let clicked = down && !previously_down;
+    if clicked && act == 0 && s.menu.page == CONTROLS_PAGE && s.menu.top[CONTROLS_PAGE] == 0
+        && s.menu.edit.is_none() && s.menu.rebind.is_none() {
+        let output = super::RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).size;
+        // The first control follows the title, subtitle and divider.
+        if fov::cursor().and_then(|pos| overlay::menu_row_at(output, pos)) == Some(3) {
+            s.menu.cursor[CONTROLS_PAGE] = 0;
+            act = CONFIRM;
+        }
+    }
     match s.menu.repeat {
         _ if pressed & DIRECTIONS != 0 => {
             let d = pressed & DIRECTIONS;
