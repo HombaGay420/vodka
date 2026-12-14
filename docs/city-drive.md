@@ -1,7 +1,7 @@
 # F10 Ocean Beach drive
 
 Load a free-roam save in game version 1.0.2.1, then choose **F10 > Controls > City driving benchmark > Start**.
-The optional ViceHook plugin moves the player to the start of the Ocean Beach route and holds them there until the ground has loaded, spawns a Coquette on the nearest road, seats the player and lets the driving AI follow a fixed route through three road points at up to 32 m/s. Traffic and pedestrians remain under normal game control. The car and route stay fixed. Traffic can affect the lane taken and elapsed time.
+The optional ViceHook plugin moves the player to the street at the south end of Shore Dr in Ocean Beach and holds them there until the ground has loaded, spawns a Coquette on the nearest road, seats the player and lets the game's driving AI follow a fixed route north along Shore Dr through four points. Each point is snapped to its nearest road node once the car is close. Traffic and pedestrians remain under normal game control. The car and route stay fixed. Traffic can affect the lane taken and elapsed time.
 
 After the car exceeds 1 m/s and moves two metres, Vodka records present timestamps until the car arrives within 15 metres of the destination. A completed drive writes per-frame intervals and average FPS to a new CSV in the active data directory's `benchmarks` folder. Missing road data, a refused vehicle, exiting the car or a timeout invalidate the drive.
 
