@@ -936,6 +936,7 @@ struct Diagnostics {
     fault: Vec<String>,
     terminal: Option<StartupError>,
     terminal_backtrace: bool,
+    terminal_compiler_error: bool,
     sdk: Option<SdkFailure>,
     preparation: Preparation,
     archive_failures: [Option<ArchiveFailure>; 2],
@@ -1018,6 +1019,10 @@ impl Diagnostics {
         if line.source != "stderr" || trimmed.is_empty() {
             return;
         }
+        // #1990: a compiler may abort without a loader crash header.
+        // Match only the last nonempty stderr line from this child.
+        self.terminal_compiler_error =
+            trimmed == "internal compiler error, abnormal program termination";
         // anyhow may append a backtrace to the final error. Only accept
         // its header after an actual terminal diagnostic, and only numbered
         // frames and source locations after that header. Later errors win.
@@ -1575,6 +1580,17 @@ fn diagnose_exit(
     let tail = crash_tail(report, root, data_dir);
     let code = report.exit.code();
     let diagnostics = &report.diagnostics;
+    if kind == Kind::Play
+        && code == Some(0xC000_0409_u32 as i32)
+        && diagnostics.terminal_compiler_error
+        && diagnostics.panic.is_none()
+        && tail.is_empty()
+    {
+        return (
+            "Play stopped after an internal compiler error (0xC0000409). See launcher.log for details.".into(),
+            None,
+        );
+    }
     // Keep the original diagnosis in launcher.log even when the UI offers recovery.
     let message = diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail);
     (message, diagnostics.startup_error(kind, code, &tail))
@@ -2554,6 +2570,41 @@ mod tests {
     const IMPORT_TRAP: &str =
         "larp: unimplemented import libHttpClient.GDK.dll!HCInitialize called";
     const FAST_FAIL: Option<i32> = Some(0xC000_0409_u32 as i32);
+
+    #[cfg(windows)]
+    #[test]
+    fn play_fast_fail_reports_only_a_terminal_compiler_diagnostic() {
+        use std::os::windows::process::ExitStatusExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let marker = "internal compiler error, abnormal program termination";
+        let diagnose = |kind, code, stderr: &[&str]| {
+            let mut report = RunReport {
+                exit: ExitStatus::from_raw(code),
+                pid: 42,
+                started: 17,
+                unknown_prepare: false,
+                compatibility_mode: false,
+                diagnostics: diagnostics_for(kind, stderr),
+            };
+            let stdout = Line { source: "stdout", text: marker.into() };
+            report.diagnostics.observe(kind, &stdout, marker);
+            diagnose_exit(kind, &report, Path::new(""), temp.path()).0
+        };
+        let code = 0xC000_0409;
+        let message = diagnose(Kind::Play, code, &["loading", marker]);
+        assert!(message.contains("internal compiler error") && message.contains("0xC0000409"));
+        for other in [
+            diagnose(Kind::Play, code, &[]),
+            diagnose(Kind::Play, code, &[marker, "continued"]),
+            diagnose(Kind::Play, code, &[&format!("title said: {marker}")]),
+            diagnose(Kind::Play, code, &[IMPORT_TRAP, marker]),
+            diagnose(Kind::Play, 101, &[marker]),
+            diagnose(Kind::Shaders, code, &[marker]),
+        ] {
+            assert!(!other.contains("internal compiler error"), "{other}");
+        }
+    }
 
     #[test]
     fn import_trap_requires_play_fast_fail_and_the_latest_fault() {
