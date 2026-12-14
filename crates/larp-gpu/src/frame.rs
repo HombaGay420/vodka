@@ -121,9 +121,14 @@ fn fps_interval(value: &str) -> Option<Duration> {
 
 impl FrameClock {
     fn apply(&mut self, configured: Option<u32>, title: Option<u32>, frame: u64) {
+        let was_unlimited = self.configured_fps == Some(0);
         self.configured_fps = configured;
         let Some(fps) = configured.or(title).filter(|&f| f > 0) else {
             self.live = None;
+            if was_unlimited && configured.is_none() {
+                // A synthetic tick can be far ahead of wall time.
+                self.restart(capped_interval(SIXTIETH));
+            }
             return;
         };
         let us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);
@@ -179,13 +184,11 @@ pub(crate) extern "system" fn set_interval(
     S_OK
 }
 
-// The title can request 16,667 us even with a higher frame_rate override.
-// Measure host headroom without changing its settings or simulation step.
-// Only full waits are synthetic. Polls keep their original timeout and
+// Unlimited host pacing (and the LARP_REPLAY_UNPACED diagnostic) skip
+// blocking waits only. Polls keep their original timeout and
 // TOKEN_ON_TIMEOUT behavior, and a successful wait still consumes one tick.
-#[cfg(feature = "replay")]
-fn diagnostic_wait(unpaced: bool, blocking: bool, plan: &mut FrameWait) {
-    if unpaced && blocking {
+fn frame_wait(unlimited: bool, blocking: bool, plan: &mut FrameWait) {
+    if unlimited && blocking {
         plan.deadline = None;
         plan.timeout = false;
     }
@@ -279,11 +282,12 @@ pub(crate) extern "system" fn wait(
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
     let limit = Duration::from_millis(u64::from(timeout_ms));
-    let (mut plan, interval) = {
+    let (mut plan, interval, unlimited) = {
         let mut clock = clock();
+        let unlimited = clock.configured_fps == Some(0);
         let now = Instant::now();
         let c = clock.timer.get_or_insert(Clock { start: now, interval: capped_interval(SIXTIETH), first: 0 });
-        (c.plan(now, last(kind).load(Ordering::Relaxed), limit), c.interval)
+        (c.plan(now, last(kind).load(Ordering::Relaxed), limit), c.interval, unlimited)
     };
     let poll = limit < interval;
     let _timed = crate::framewaits::call(if poll {
@@ -293,7 +297,8 @@ pub(crate) extern "system" fn wait(
     });
     plan.catch_up(last(kind).load(Ordering::Relaxed));
     #[cfg(feature = "replay")]
-    diagnostic_wait(unpaced(), !poll, &mut plan);
+    let unlimited = unlimited || unpaced();
+    frame_wait(unlimited, !poll, &mut plan);
     let wait_us = sleep_then_spin(plan.deadline).as_micros() as u64;
     crate::framewaits::slept(wait_us);
     crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
@@ -368,14 +373,25 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "replay")]
     #[test]
-    fn unpaced_probe_leaves_poll_timeouts_and_normal_waits_alone() {
+    fn leaving_unlimited_restarts_pacing_even_without_a_title_cap() {
+        let mut clock = FrameClock::default();
+        clock.apply(Some(0), None, 100);
+        assert!(clock.live.is_none());
+        clock.apply(None, None, 101);
+        assert_eq!(clock.timer.as_ref().unwrap().interval, capped_interval(SIXTIETH));
+        clock.apply(Some(0), None, 102);
+        clock.apply(Some(40), None, 103);
+        assert_eq!(clock.timer.as_ref().unwrap().interval, capped_interval(Duration::from_millis(25)));
+    }
+
+    #[test]
+    fn unlimited_leaves_poll_timeouts_and_normal_waits_alone() {
         let deadline = Some(Instant::now());
         for (unpaced, blocking) in [(false, false), (false, true), (true, false), (true, true)] {
             for timeout in [false, true] {
                 let mut plan = FrameWait { tick: 42, timeout, deadline };
-                diagnostic_wait(unpaced, blocking, &mut plan);
+                frame_wait(unpaced, blocking, &mut plan);
                 let bypass = unpaced && blocking;
                 assert_eq!(plan.deadline, if bypass { None } else { deadline });
                 assert_eq!(plan.timeout, timeout && !bypass);
