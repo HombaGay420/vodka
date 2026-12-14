@@ -17,14 +17,23 @@ fn translator(source: &str) -> Cow<'_, str> {
 
 fn cache_source(source: &str) -> Cow<'_, str> {
     let lf = source.replace("\r\n", "\n");
+    // 2102 moved storage and tests out of the hashed file. BLAKE3 streams
+    // this text before the host settings, so a saved final digest cannot
+    // reproduce the old prefix. Keep the release input as data, never code.
     if blake3::hash(lf.as_bytes()).to_hex().as_str()
-        == "bf1336fa8528e773e77a08d050c63825cbaf46ce9cbe84796daca49801b7a667"
+        == "a0b4a071a94957f3c9fdf230a8e3002a8095c9d738b72cd055472de6565f666a"
     {
-        return Cow::Owned(lf
-            .replace(r#"crate::cache_inputs::sources(include_str!("shader_cache.rs"))"#, r#"larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")])"#)
-            .replace("source.as_ref());", "source);"));
+        return Cow::Borrowed(include_str!("shader_cache_v073.txt"));
     }
     Cow::Borrowed(source)
+}
+
+#[test]
+fn split_source_preserves_the_release_prefix_for_both_checkout_styles() {
+    let source = include_str!("shader_cache.rs").replace("\r\n", "\n");
+    for input in [source.clone(), source.replace('\n', "\r\n")] {
+        assert_eq!(cache_source(&input), include_str!("shader_cache_v073.txt"));
+    }
 }
 
 #[test]
