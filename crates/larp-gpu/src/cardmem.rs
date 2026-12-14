@@ -791,20 +791,6 @@ mod tests {
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
 
     #[test]
-    fn pressure_reports_the_cards_own_sample_even_below_its_budget() {
-        // The title pool's 3977 MiB in #1203 is not the card's budget.
-        // Use can cross the target between summaries without filling the card.
-        let f = Figures { budget: 5701 << 20, system: 5701 << 20, used: 5550 << 20 };
-        assert!(f.used > f.target() && f.used < f.budget);
-        assert_eq!(pressure_card_mb(Some(f)), [Some(5550), Some(5701), Some(5522), None]);
-        let capped = Figures { budget: 4096 << 20, used: 0, ..f };
-        assert_eq!(pressure_card_mb(Some(capped)), [Some(0), Some(4096), Some(3936), Some(5701)]);
-        let zero = Figures { budget: 0, system: 0, used: 0 };
-        assert_eq!(pressure_card_mb(Some(zero)), [Some(0), Some(0), Some(0), None]);
-        assert_eq!(pressure_card_mb(None), [None; 4]);
-    }
-
-    #[test]
     fn budget_window_pairs_each_use_with_its_effective_budget_and_resets_after_reporting() {
         let mut window = BudgetWindow::EMPTY;
         let f = Figures { budget: 7 * GIB, system: 8 * GIB, used: 7 * GIB - (16 << 20) };
@@ -822,6 +808,20 @@ mod tests {
         assert_eq!(window, BudgetWindow::EMPTY);
         let (_, next) = window.observe(2 * SUMMARY_FRAMES, Some(f), 0).unwrap();
         assert_eq!((next.samples, next.min_headroom_mb, next.refused), (1, Some(16), 0));
+    }
+
+    #[test]
+    fn pressure_reports_the_cards_own_sample_even_below_its_budget() {
+        // The title pool's 3977 MiB in #1203 is not the card's budget.
+        // Use can cross the target between summaries without filling the card.
+        let f = Figures { budget: 5701 << 20, system: 5701 << 20, used: 5550 << 20 };
+        assert!(f.used > f.target() && f.used < f.budget);
+        assert_eq!(pressure_card_mb(Some(f)), [Some(5550), Some(5701), Some(5522), None]);
+        let capped = Figures { budget: 4096 << 20, used: 0, ..f };
+        assert_eq!(pressure_card_mb(Some(capped)), [Some(0), Some(4096), Some(3936), Some(5701)]);
+        let zero = Figures { budget: 0, system: 0, used: 0 };
+        assert_eq!(pressure_card_mb(Some(zero)), [Some(0), Some(0), Some(0), None]);
+        assert_eq!(pressure_card_mb(None), [None; 4]);
     }
 
     #[test]
