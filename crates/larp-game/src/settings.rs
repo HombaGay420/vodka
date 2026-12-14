@@ -402,6 +402,7 @@ pub const SETTINGS: &[Setting] = &[
         // camera, the UI and the render pools its aspect.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
+            c("5120x2160", size(5120, 2160)),
             c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
             c("3440x1440", size(3440, 1440)),
@@ -923,7 +924,10 @@ mod tests {
             assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
             // Only offer unlisted sizes covered by the hosted patches.
             if !title_lists(w, h) {
-                assert!(w * 10 == h * 16 || matches!((w, h), (3440, 1440) | (2560, 1080) | (2752, 2064)), "{w}x{h}");
+                assert!(
+                    w * 10 == h * 16 || matches!((w, h), (3440, 1440) | (5120, 2160) | (2560, 1080) | (2752, 2064)),
+                    "{w}x{h}"
+                );
                 assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));
             }
         }
@@ -952,6 +956,10 @@ mod tests {
         assert_eq!((w, h), (3440, 1440));
         assert!(!title_lists(w, h));
         assert_eq!(ui_plane(w, h), (5160, 2160));
+        // 5K2K ultrawide (#2241): the same hosted patches, UI plane as budgeted in hooks.
+        let (w, h) = output_choice("5120x2160").unwrap();
+        assert!(!title_lists(w, h));
+        assert_eq!(ui_plane(w, h), (5171, 2182));
     }
 
     #[test]
