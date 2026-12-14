@@ -390,6 +390,16 @@ fn append_entry(
     entry: &Entry,
     write_buf: &mut Vec<u8>,
 ) -> std::io::Result<WriteOutcome> {
+    append_with_checksum(store, files, entry, write_buf, |bytes| zlib_rs::crc32::crc32(0, bytes))
+}
+
+fn append_with_checksum(
+    store: &Store,
+    files: &mut Files,
+    entry: &Entry,
+    write_buf: &mut Vec<u8>,
+    checksum: impl FnOnce(&[u8]) -> u32,
+) -> std::io::Result<WriteOutcome> {
     if store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&entry.key) {
         return Ok(WriteOutcome::Duplicate);
     }
@@ -407,7 +417,7 @@ fn append_entry(
         return Ok(WriteOutcome::OverCap);
     }
     // Avoid scanning decoded textures that cannot fit in the remaining space.
-    loc.crc = zlib_rs::crc32::crc32(0, bytes);
+    loc.crc = checksum(bytes);
     let head_len = RECORD_HEAD + entry.path.len();
     let merge = bytes.len() <= WRITE_MERGE_MAX;
     write_buf.clear();
@@ -969,7 +979,10 @@ mod tests {
         let mut files = load(&store, &dir.0).unwrap();
         let mut buf = Vec::new();
         let too_big = make_entry(&file, 0, &[2; 4097]);
-        assert!(matches!(append_entry(&store, &mut files, &too_big, &mut buf), Ok(WriteOutcome::OverCap)));
+        let rejected = append_with_checksum(&store, &mut files, &too_big, &mut buf, |_| {
+            panic!("a rejected record must not scan the payload")
+        });
+        assert!(matches!(rejected, Ok(WriteOutcome::OverCap)));
         assert_eq!(files.data_end, HEADER);
         assert!(buf.is_empty());
         let exact = make_entry(&file, 0, &data);
