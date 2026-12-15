@@ -7166,6 +7166,26 @@ fn late_threads() {
 /// time flights have landed. Counted as a settle for `why`, and its time
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
+/// The oldest flight in the line, for a long wait's report: its queue, number,
+/// awaited and completed fence values, list count and the pipelines it ran.
+fn oldest_flight(line: &Line) -> Option<(usize, u64, u64, u64, usize, Vec<String>)> {
+    let f = line.line.iter().find_map(|item| match item {
+        Late::Run(f) => Some(f),
+        _ => None,
+    })?;
+    let mut pipelines: Vec<String> = f
+        .lists
+        .iter()
+        .flat_map(|l| {
+            l.host().pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        })
+        .collect();
+    pipelines.dedup();
+    // SAFETY: a plain query.
+    let completed = host().map_or(0, |host| unsafe { host.fences[f.queue].GetCompletedValue() });
+    Some((f.queue, f.number, f.fence, completed, f.lists.len(), pipelines))
+}
+
 fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let mut line = line();
     if done(&line) {
@@ -7177,46 +7197,25 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
         crate::queues::settled();
     }
     let was_working = working(false);
-    // What the wait is behind, for a long one (#1411): the oldest flight.
-    let oldest = line
-        .line
-        .iter()
-        .find_map(|item| match item {
-            Late::Run(f) => Some(f),
-            _ => None,
-        })
-        .map(|f| {
-            let mut pipelines: Vec<String> = f
-                .lists
-                .iter()
-                .flat_map(|l| {
-                    l.host()
-                        .pipelines
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .iter()
-                        .map(|s| s.to_string())
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            pipelines.dedup();
-            // SAFETY: a plain query.
-            let completed = host().map_or(0, |host| unsafe {
-                host.fences[f.queue].GetCompletedValue()
-            });
-            (
-                f.queue,
-                f.number,
-                f.fence,
-                completed,
-                f.lists.len(),
-                pipelines,
-            )
-        });
     let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
     let waiting = std::time::Instant::now();
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
+    // What a long wait is behind (#1411): the oldest flight still in the line once the
+    // wait has lasted `LONG_WAIT_MS`. Looked up only then, so short waits cost nothing more.
+    let long = std::time::Duration::from_millis(cardwait::LONG_WAIT_MS);
+    let mut looked = false;
+    let mut oldest = None;
     while !done(&line) {
+        if !looked {
+            let left = long.saturating_sub(waiting.elapsed());
+            if left.is_zero() {
+                looked = true;
+                oldest = oldest_flight(&line);
+                continue;
+            }
+            line = LINE_LANDED.wait_timeout(line, left).unwrap_or_else(|e| e.into_inner()).0;
+            continue;
+        }
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
     drop(noted);
