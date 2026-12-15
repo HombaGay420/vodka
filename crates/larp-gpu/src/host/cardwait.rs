@@ -87,3 +87,103 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
         }
     }
 }
+
+/// A CPU-side wait for the card at least this long is described once
+/// ([`long_wait`]): which queue and fence value it waited on (#1411).
+pub(super) const LONG_WAIT_MS: u64 = 500;
+
+/// At most one long-wait line in this many milliseconds.
+const LONG_WAIT_EVERY_MS: u64 = 10_000;
+
+/// What a long wait waited on, for the log.
+pub(super) struct LongWait<'a> {
+    pub why: &'a str,
+    pub queue: &'a str,
+    pub flight: u64,
+    pub awaited: u64,
+    pub completed: u64,
+    pub lists: usize,
+    pub pipelines: &'a [String],
+}
+
+/// The text of a long-wait line; pipelines are cut to a few so the line
+/// stays short.
+pub(super) fn describe_long(ms: u64, w: &LongWait<'_>) -> String {
+    const SHOWN: usize = 6;
+    let mut pipelines = w
+        .pipelines
+        .iter()
+        .take(SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if w.pipelines.len() > SHOWN {
+        pipelines.push_str(&format!(", +{} more", w.pipelines.len() - SHOWN));
+    }
+    format!(
+        "{ms} ms waiting for {} on the {} queue: flight {}, fence awaited {} completed {} ({} behind), {} lists, pipelines [{pipelines}]",
+        w.why,
+        w.queue,
+        w.flight,
+        w.awaited,
+        w.completed,
+        w.awaited.saturating_sub(w.completed),
+        w.lists,
+    )
+}
+
+/// Whether a long-wait line may be said at `now_ms` (rate limit).
+fn long_allowed(last: &std::sync::atomic::AtomicU64, now_ms: u64) -> bool {
+    use std::sync::atomic::Ordering;
+    let before = last.load(Ordering::Relaxed);
+    if before != 0 && now_ms.saturating_sub(before) < LONG_WAIT_EVERY_MS {
+        return false;
+    }
+    last.compare_exchange(before, now_ms.max(1), Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+}
+
+/// Says a wait of `ms` (at least [`LONG_WAIT_MS`]) and what it waited on,
+/// rate-limited. Only a log line: nothing waits differently.
+pub(super) fn long_wait(ms: u64, w: &LongWait<'_>) {
+    static START: OnceLock<Instant> = OnceLock::new();
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if ms < LONG_WAIT_MS {
+        return;
+    }
+    let now_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
+    if long_allowed(&LAST, now_ms) {
+        tracing::warn!("long gpu wait: {}", describe_long(ms, w));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describes_a_long_wait() {
+        let pipelines: Vec<String> = (0..8).map(|i| format!("p{i}")).collect();
+        let w = LongWait {
+            why: "a read back",
+            queue: "compute",
+            flight: 42,
+            awaited: 100,
+            completed: 97,
+            lists: 3,
+            pipelines: &pipelines,
+        };
+        assert_eq!(
+            describe_long(4184, &w),
+            "4184 ms waiting for a read back on the compute queue: flight 42, fence awaited 100 completed 97 (3 behind), 3 lists, pipelines [p0, p1, p2, p3, p4, p5, +2 more]"
+        );
+    }
+
+    #[test]
+    fn rate_limits_long_waits() {
+        let last = std::sync::atomic::AtomicU64::new(0);
+        assert!(long_allowed(&last, 5));
+        assert!(!long_allowed(&last, 5 + LONG_WAIT_EVERY_MS - 1));
+        assert!(long_allowed(&last, 5 + LONG_WAIT_EVERY_MS));
+    }
+}

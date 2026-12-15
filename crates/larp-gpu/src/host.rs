@@ -7177,6 +7177,42 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
         crate::queues::settled();
     }
     let was_working = working(false);
+    // What the wait is behind, for a long one (#1411): the oldest flight.
+    let oldest = line
+        .line
+        .iter()
+        .find_map(|item| match item {
+            Late::Run(f) => Some(f),
+            _ => None,
+        })
+        .map(|f| {
+            let mut pipelines: Vec<String> = f
+                .lists
+                .iter()
+                .flat_map(|l| {
+                    l.host()
+                        .pipelines
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            pipelines.dedup();
+            // SAFETY: a plain query.
+            let completed = host().map_or(0, |host| unsafe {
+                host.fences[f.queue].GetCompletedValue()
+            });
+            (
+                f.queue,
+                f.number,
+                f.fence,
+                completed,
+                f.lists.len(),
+                pipelines,
+            )
+        });
     let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
     let waiting = std::time::Instant::now();
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
@@ -7189,6 +7225,30 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     stood(waiting);
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
+    if let Some((queue, flight, awaited, completed, lists, pipelines)) = &oldest {
+        let why = match why {
+            WHY_SYNC => "a synchronous settle",
+            WHY_VALUE => "a value wait",
+            WHY_STALE => "a stale settle",
+            WHY_READ => "a read back",
+            WHY_RUN => "a run",
+            WHY_MOST => "room in the line",
+            WHY_FENCE => "a title fence",
+            _ => "flights to land",
+        };
+        cardwait::long_wait(
+            us / 1000,
+            &cardwait::LongWait {
+                why,
+                queue: crate::queues::name(*queue),
+                flight: *flight,
+                awaited: *awaited,
+                completed: *completed,
+                lists: *lists,
+                pipelines,
+            },
+        );
+    }
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
