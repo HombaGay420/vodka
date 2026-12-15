@@ -408,6 +408,7 @@ fn guest_code(tail: &str) -> Option<i32> {
         .flatten()
 }
 
+#[cfg(test)]
 #[test]
 fn startup_faults_distinguish_heap_corruption_and_d3d12core_from_stack_frames() {
     let tail = "larp: unhandled exception 0xc0000005 at D3D12Core.dll+0x1d36be (read 0x8)";
