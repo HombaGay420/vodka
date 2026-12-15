@@ -57,6 +57,18 @@ float4 texel(Corner c) : SV_Target {
     float2 uv = float2(centered ? (c.uv.x - 0.5) / ui_width + 0.5 : c.uv.x, c.uv.y);
     float4 col = plane.Sample(stretch, uv);
     if (centered && (uv.x < 0.0 || uv.x > 1.0)) {
+        // A full-screen fade (the whole plane one colour at one alpha, judged from its edges) covers the bars too.
+        float4 fade = plane.SampleLevel(stretch, float2(0.0, 0.5), 0.0);
+        float2 edges[7] = { float2(0.0, 0.05), float2(0.0, 0.95), float2(1.0, 0.05), float2(1.0, 0.5),
+                            float2(1.0, 0.95), float2(0.5, 0.01), float2(0.5, 0.99) };
+        float spread = 0.0;
+        [unroll] for (uint i = 0; i < 7; i++) {
+            float4 d = abs(plane.SampleLevel(stretch, edges[i], 0.0) - fade);
+            spread = max(spread, max(max(d.r, d.g), max(d.b, d.a)));
+        }
+        if (spread < 0.02 && fade.a > 0.01) {
+            col = fade;
+        } else {
         if (uv.y > 0.125 && uv.y < 0.875) discard;
         float4 left = plane.SampleLevel(stretch, float2(0.0, uv.y), 0.0);
         float4 right = plane.SampleLevel(stretch, float2(1.0, uv.y), 0.0);
@@ -64,6 +76,7 @@ float4 texel(Corner c) : SV_Target {
         float3 rgb = max(left.rgb, right.rgb);
         if (alpha < 0.90 || max(rgb.r, max(rgb.g, rgb.b)) > 0.03) discard;
         col = float4(0.0, 0.0, 0.0, alpha);
+        }
     }
     // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
