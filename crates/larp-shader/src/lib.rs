@@ -149,6 +149,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_INPUT_CASTS",
     "LARP_INTERP_HIGH_HALF",
     "LARP_JOINED_TABLES",
+    "LARP_LEAN_COMPUTE_HASHES",
     "LARP_LIGHTING_GATES",
     "LARP_LOCAL_INPUTS",
     "LARP_LOCAL_LANE_READS",
@@ -169,8 +170,6 @@ pub const SWITCHES: &[&str] = &[
     "LARP_PIXEL_WAVE_SKIP",
     "LARP_PLAIN_INTS",
     "LARP_PROMOTE_BINDINGS",
-    "LARP_WATER_TILE_GUARD",
-    "LARP_LEAN_COMPUTE_HASHES",
     "LARP_PROMOTE_CBVS",
     "LARP_PROMOTE_SAMPLERS",
     "LARP_PROMOTE_SRVS",
@@ -184,6 +183,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADOW_CS_RELIEF",
     "LARP_STAGE_WEIGHTS",
     "LARP_UNIFIED_ABI_PLANNER",
+    "LARP_WATER_TILE_GUARD",
     "LARP_WAVE32_INTRINSICS",
     "LARP_WAVE_FAST_SKIP",
     "LARP_WAVE_UNIFORM_OPT",
@@ -198,6 +198,16 @@ pub(crate) fn paired_shadows() -> bool {
         !std::env::var("LARP_PAIRED_SHADOWS")
             .is_ok_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
     })
+}
+
+#[cfg(test)]
+mod switches_tests {
+    #[test]
+    fn switches_are_sorted_and_unique() {
+        for pair in super::SWITCHES.windows(2) {
+            assert!(pair[0] < pair[1], "{} must come before {}", pair[1], pair[0]);
+        }
+    }
 }
 
 #[cfg(test)]
