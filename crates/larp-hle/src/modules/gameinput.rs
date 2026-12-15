@@ -2064,6 +2064,51 @@ extern "system" fn current_reading(
 }
 
 #[test]
+fn poll_switches_auto_prompts_only_on_a_new_key_press() {
+    // LAST_INPUT is process-wide, so run the real poll in a child process.
+    const CHILD: &str = "LARP_TEST_GAMEINPUT_PROMPT_POLL";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let hub = Hub::new(Box::new(host::Host::default()));
+    let key = |vk| KeyState { virtual_key: vk, ..Default::default() };
+    let rest = PadState::default();
+    let poll = |pad, keys: &[KeyState]| {
+        hub.state().poll(&hub.devices, pad, keys.to_vec());
+        last_input()
+    };
+    // A first press switches to key caps.
+    note_input(LastInput::Pad);
+    assert_eq!(poll(rest, &[key(0x41)]), Some(LastInput::KeyboardMouse), "new key");
+    // The pad takes over while that key stays held (stuck or virtual, #2521).
+    // The held key must not pull the prompts back once the pad lets go.
+    note_input(LastInput::Pad);
+    for _ in 0..3 {
+        assert_eq!(poll(rest, &[key(0x41)]), Some(LastInput::Pad), "held key");
+    }
+    // Another key on top of the held one is a new press.
+    assert_eq!(poll(rest, &[key(0x41), key(0x42)]), Some(LastInput::KeyboardMouse), "second key");
+    // A new key pressed together with the pad leaves the pad's prompts.
+    note_input(LastInput::Pad);
+    let pressed = PadState { buttons: A, ..rest };
+    assert_eq!(poll(pressed, &[key(0x43)]), Some(LastInput::Pad), "key with pad");
+    // Releasing everything and pressing again counts once more.
+    assert_eq!(poll(rest, &[]), Some(LastInput::Pad), "released");
+    assert_eq!(poll(rest, &[key(0x43)]), Some(LastInput::KeyboardMouse), "pressed again");
+}
+
+#[test]
 fn only_a_successful_current_pad_read_consumes_a_tap() {
     // Hub::new creates no polling thread. Supply both readings directly.
     let hub = Hub::new(Box::new(host::Host::default()));
