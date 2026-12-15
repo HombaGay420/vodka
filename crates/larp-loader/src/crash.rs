@@ -63,9 +63,19 @@ fn append_to_log(text: &str) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    append_record(file, now, std::process::id(), text);
+}
+
+// Several threads can fail at once (a removed device fails every list
+// reset). `write!` on a file issues one write per formatted piece, so their
+// headers interleaved ("unix time unix time 17…17…") and the launcher could
+// no longer find this run's record. Build the record first and append it in
+// one write: an append-only handle places each write whole at the end.
+fn append_record(file: &std::path::Path, now: u64, process: u32, text: &str) {
+    let record = format!("unix time {now}, process {process}\n{text}\n");
     let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
     if let Ok(mut f) = opened {
-        let _ = write!(f, "unix time {now}, process {}\n{text}\n", std::process::id());
+        let _ = f.write_all(record.as_bytes());
     }
 }
 
@@ -1059,6 +1069,34 @@ mod report_tests {
                 "  title said: finished\n",
             )
         );
+    }
+
+    #[test]
+    fn concurrent_records_keep_whole_headers() {
+        let file = std::env::temp_dir().join(format!("larp-crash-records-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let body = "larp: host GPU failure: a host command list did not reset\n  title said: loading";
+        std::thread::scope(|s| {
+            for t in 0..8u32 {
+                let file = &file;
+                s.spawn(move || {
+                    for i in 0..50u64 {
+                        append_record(file, 1_797_353_951 + i, 21_032 + t, body);
+                    }
+                });
+            }
+        });
+        let text = std::fs::read_to_string(&file).unwrap();
+        let _ = std::fs::remove_file(&file);
+        let headers: Vec<&str> = text.lines().filter(|l| l.contains("unix time")).collect();
+        assert_eq!(headers.len(), 8 * 50);
+        for header in headers {
+            let rest = header.strip_prefix("unix time ").unwrap();
+            let (time, process) = rest.split_once(", process ").unwrap();
+            assert!(time.parse::<u64>().is_ok(), "{header:?}");
+            assert!(process.parse::<u32>().is_ok(), "{header:?}");
+        }
+        assert_eq!(text.matches(body).count(), 8 * 50);
     }
 
     #[test]
