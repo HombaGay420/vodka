@@ -271,8 +271,6 @@ pub fn ask_generator(which: Option<u32>) {
     );
 }
 
-/// Multiplier (`2..=4`) requested via `settings.ini` when `frame_generator = xess`
-/// (`3`) and `frame_generation` is non-zero (`1..=3` generated frames), else `0`.
 /// Frames in a row DLSS-G must be paused for `no_inputs` (map, menus,
 /// full-screen interface) before the frame cap follows its output rate.
 const UNCAP_AFTER: u32 = 8;
@@ -298,6 +296,8 @@ fn uncap_multiplier(streak: u32, count: u32) -> u32 {
     if streak >= UNCAP_AFTER { count.saturating_add(1) } else { 1 }
 }
 
+/// Multiplier (`2..=4`) requested via `settings.ini` when `frame_generator = xess`
+/// (`3`) and `frame_generation` is non-zero (`1..=3` generated frames), else `0`.
 pub(crate) fn asked_xess_multiplier() -> u32 {
     if ASKED_GENERATOR.load(Relaxed) != 3 {
         return 0;
