@@ -248,7 +248,7 @@ extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn split_switches_default_off_and_opt_in() {
+    fn lighting_split_defaults_off_and_opts_in() {
         for off in [None, Some(""), Some("0"), Some("off"), Some("no"), Some("false"), Some("junk")] {
             assert!(!parse_split_opt_in(off), "{off:?}");
         }
@@ -2423,9 +2423,9 @@ fn lighting_boost_enabled() -> bool {
     })
 }
 
-/// Opt-in parse for the split-recording switches: on only for an explicit
-/// `1`/`true`/`on`/`yes`. Off by default since the v0.7.4 splits draw
-/// full-frame colour stripes in lit areas (#2676, #2704, #2747).
+/// Opt-in parse for `LARP_LIGHTING_SPLIT`: on only for an explicit
+/// `1`/`true`/`on`/`yes`. Off by default since the v0.7.4 lighting split
+/// draws full-frame colour stripes in lit areas (#2676, #2704, #2747).
 fn parse_split_opt_in(val: Option<&str>) -> bool {
     matches!(
         val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
@@ -2476,13 +2476,16 @@ fn rt_phase_boost_enabled() -> bool {
     })
 }
 
+/// On by default: the phase-11 split alone records cleanly (RX 9070 XT,
+/// RADV; #2751), and only the lighting split draws the stripes.
 fn p11_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    // Unit tests drive the split code paths directly.
-    if cfg!(test) {
-        return true;
-    }
-    *ON.get_or_init(|| parse_split_opt_in(std::env::var("LARP_P11_SPLIT").ok().as_deref()))
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_P11_SPLIT").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
