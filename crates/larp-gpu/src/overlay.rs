@@ -498,6 +498,27 @@ fn scale(panel: &Panel, width: u32, height: u32) -> u32 {
     s
 }
 
+/// Hit-test a visible menu row in the same centered layout used to render it.
+pub fn menu_row_at((width, height): (u32, u32), [x, y]: [f32; 2]) -> Option<usize> {
+    let slot = &SLOTS[Place::Middle as usize];
+    if !slot.shown.load(Ordering::Acquire) { return None; }
+    let guard = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
+    let panel = &guard.as_ref()?.1;
+    let s = scale(panel, width, height);
+    if s == 0 { return None; }
+    let look = Look::menu(s);
+    let (w, h) = size(panel, &look);
+    let left = ((width - w * s) / 2) as f32;
+    if !(left..left + (w * s) as f32).contains(&(x * width as f32)) { return None; }
+    let y = (y * height as f32 - ((height - h * s) / 2) as f32) / s as f32;
+    let mut at = top(panel, &look);
+    panel.rows.iter().position(|row| {
+        let start = at;
+        at += row_height(&row.band, &look);
+        (start as f32..at as f32).contains(&y)
+    })
+}
+
 /// The pointer's fractional column on the settings slider row. During a
 /// drag keep tracking horizontally even if the pointer leaves the row.
 /// The cursor is normalized to the client area, which may stretch the output.
@@ -669,6 +690,12 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             // edge separately can lose the final partial column or row.
             let x1 = (x0 + (glyph[0].len() as f32 * k).ceil() as u32).min(width);
             let y1 = (y0 + (GLYPH_H as f32 * k).ceil() as u32).min(height);
+            // At whole scales each output pixel belongs to exactly one font
+            // pixel. Leave the background untouched where the glyph is clear.
+            if k >= 1.0 && k.fract() == 0.0 {
+                draw_whole_glyph(&mut pixels, width, glyph, [x0, y0, x1, y1], k as u32, colour);
+                continue;
+            }
             for y in y0..y1 {
                 let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
                 for x in x0..x1 {
@@ -701,6 +728,37 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     }
 }
 
+#[inline]
+fn draw_whole_glyph<const N: usize>(
+    pixels: &mut [[u8; 3]],
+    width: u32,
+    glyph: &[[bool; N]],
+    [x0, y0, x1, y1]: [u32; 4],
+    step: u32,
+    colour: [u8; 3],
+) {
+    for (gy, bits) in glyph.iter().enumerate() {
+        let top = y0 + gy as u32 * step;
+        if top >= y1 {
+            break;
+        }
+        for (gx, &set) in bits.iter().enumerate() {
+            if !set {
+                continue;
+            }
+            let left = x0 + gx as u32 * step;
+            if left >= x1 {
+                break;
+            }
+            let right = (left + step).min(x1);
+            for y in top..(top + step).min(y1) {
+                let row = (y * width) as usize;
+                pixels[row + left as usize..row + right as usize].fill(colour);
+            }
+        }
+    }
+}
+
 /// How a back buffer's texel is laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Texel {
@@ -714,6 +772,23 @@ pub(crate) enum Texel {
 impl Texel {
     pub(crate) fn bytes(self) -> usize {
         if self == Texel::Rgba16f { 8 } else { 4 }
+    }
+}
+
+#[test]
+fn float_overlay_table_matches_each_display_value() {
+    // Each channel visits all 256 values in a different order.
+    let pixels = (0..=u8::MAX).map(|v| [v, v.wrapping_add(73), !v]).collect();
+    let picture = Picture { width: 256, height: 1, pixels };
+    let mut output = [[0u16; 4]; 256];
+    // SAFETY: one tightly packed row of 256 RGBA16F texels.
+    unsafe { encode(&picture, Texel::Rgba16f, output.as_mut_ptr().cast(), 256 * 8) };
+    for (pixel, actual) in picture.pixels.iter().zip(output) {
+        let [r, g, b] = pixel.map(|v| {
+            let c = f32::from(v) / 255.0;
+            half(if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) })
+        });
+        assert_eq!(actual, [r, g, b, half(1.0)]);
     }
 }
 
@@ -741,6 +816,7 @@ fn half(v: f32) -> u16 {
 pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
     let pq = (texel == Texel::Rgb10a2 && crate::hdr::hdr_active()).then(crate::hdr::paper_white);
     let mut pq_cache: std::collections::HashMap<[u8; 3], u32> = std::collections::HashMap::new();
+    let mut palette = [None; 256];
     let linear = |v: u8| {
         let c = f32::from(v) / 255.0;
         if c <= 0.04045 {
@@ -749,10 +825,36 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
             ((c + 0.055) / 1.055).powf(2.4)
         }
     };
+    // Only 256 display values can occur in an overlay channel.
+    static TABLE: OnceLock<[u16; 256]> = OnceLock::new();
+    let linear = (texel == Texel::Rgba16f).then(|| {
+        TABLE.get_or_init(|| std::array::from_fn(|i| half(linear(i as u8))))
+    });
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
         let out = unsafe { to.add(y * pitch) };
+        if let Some(white) = pq {
+            // Track the last colour without scanning ahead. Keep one slot per red
+            // value for alternating colours, and check the full key on collisions.
+
+            let mut last = None;
+            for (x, &rgb) in row.iter().enumerate() {
+                let word = match last {
+                    Some((prev, word)) if prev == rgb => word,
+                    _ => {
+                        let word = cached_word(&mut palette, rgb, || {
+                            *pq_cache.entry(rgb).or_insert_with(|| crate::hdr::pq_word(rgb, white))
+                        });
+                        last = Some((rgb, word));
+                        word
+                    }
+                };
+                // SAFETY: x is within the row, including for unaligned pitches.
+                unsafe { out.add(4 * x).cast::<u32>().write_unaligned(word) };
+            }
+            continue;
+        }
         for (x, &[r, g, b]) in row.iter().enumerate() {
             // SAFETY: as above; `x` is below the width.
             unsafe {
@@ -767,22 +869,41 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         .write_unaligned([b, g, r, 255]),
                     Texel::Rgb10a2 => {
                         let ten = |v: u8| u32::from(v) * 1023 / 255;
-                        let v = match pq {
-                            Some(white) => *pq_cache
-                                .entry([r, g, b])
-                                .or_insert_with(|| crate::hdr::pq_word([r, g, b], white)),
-                            None => ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30,
-                        };
+                        let v = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
                     }
                     Texel::Rgba16f => {
-                        let v = [half(linear(r)), half(linear(g)), half(linear(b)), half(1.0)];
+                        let lut = linear.expect("float output has a channel table");
+                        let v = [lut[r as usize], lut[g as usize], lut[b as usize], half(1.0)];
                         out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
                     }
                 }
             }
         }
     }
+}
+
+fn cached_word(palette: &mut [Option<([u8; 3], u32)>; 256], rgb: [u8; 3], lookup: impl FnOnce() -> u32) -> u32 {
+    let slot = &mut palette[rgb[0] as usize];
+    if let Some((key, word)) = *slot {
+        if key == rgb {
+            return word;
+        }
+    }
+    let word = lookup();
+    *slot = Some((rgb, word));
+    word
+}
+
+#[test]
+fn hdr_palette_checks_all_channels_on_collisions() {
+    let mut palette = [None; 256];
+    let a = [5, 6, 7];
+    let b = [5, 6, 8];
+    assert_eq!(cached_word(&mut palette, a, || 1), 1);
+    assert_eq!(cached_word(&mut palette, a, || panic!()), 1);
+    assert_eq!(cached_word(&mut palette, b, || 2), 2);
+    assert_eq!(cached_word(&mut palette, a, || 1), 1);
 }
 
 /// Snapshot the new panel under the same lock as its generation. Fitting,
@@ -1101,6 +1222,45 @@ mod copy {
 #[cfg(test)]
 mod theme_tests {
     use super::*;
+
+    #[test]
+    fn integer_glyph_clips_inside_the_last_column_and_row() {
+        let bg = [1, 2, 3];
+        let ink = [71, 20, 9];
+        let mut pixels = [bg; 6 * 6];
+        // At scale two the last filled block crosses both exclusive edges.
+        draw_whole_glyph(&mut pixels, 6, &[[true, true], [false, true]], [1, 1, 4, 4], 2, ink);
+        for (i, &pixel) in pixels.iter().enumerate() {
+            let (x, y) = (i % 6, i / 6);
+            let filled = (1..=3).contains(&x) && (1..=2).contains(&y) || (x, y) == (3, 3);
+            assert_eq!(pixel, if filled { ink } else { bg }, "({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn whole_scale_text_matches_the_font_over_a_selected_band() {
+        let colour = [17, 103, 221];
+        for scale in [1, 2, 3, 4] {
+            let look = Look::menu(scale);
+            let mut panel = Panel { columns: 3, rows: vec![Row { band: Band::Selected, spans: vec![] }] };
+            let mut expected = raster(&panel, look);
+            panel.rows[0].spans.push(Span { column: 1, text: "A?X".into(), tone: Tone::Rgb(colour) });
+            let y0 = look.px(look.margin + (look.row - GLYPH_H) / 2);
+            // The final X is past the panel's last column.
+            for (column, c) in [(1, 'A'), (2, '?')] {
+                let x0 = look.px(look.margin + column * CELL_W + 1);
+                let glyph = font::glyph(c);
+                for y in 0..GLYPH_H * scale {
+                    for x in 0..glyph[0].len() as u32 * scale {
+                        if glyph[(y / scale) as usize][(x / scale) as usize] {
+                            expected.pixels[((y0 + y) * expected.width + x0 + x) as usize] = colour;
+                        }
+                    }
+                }
+            }
+            assert_eq!(raster(&panel, look).pixels, expected.pixels);
+        }
+    }
 
     #[test]
     fn small_f9_glyphs_keep_the_last_partial_column() {

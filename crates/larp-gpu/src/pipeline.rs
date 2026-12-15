@@ -23,7 +23,6 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
@@ -982,7 +981,7 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     let p = pipeline(this);
-    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+    make::ready(p.quad.get_or_init(|| make::shared_quad(&p.host)))
 }
 
 /// Host pipelines queued and not made yet.
@@ -1339,22 +1338,9 @@ pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
-// Set once, before title code starts, only for builds with a verified loading
-// barrier. An unknown build or a failed hook retains the original menu hold.
-static PHASE_WAIT_INSTALLED: AtomicBool = AtomicBool::new(false);
-
-pub fn render_phase_wait_installed() {
-    PHASE_WAIT_INSTALLED.store(true, Ordering::Release);
-}
-
-fn gate_menu_input(startup: bool, phase_wait_installed: bool) -> bool {
-    startup && !phase_wait_installed
-}
-
-/// All keyboard, controller and mouse paths consult the same gate. Background
-/// compilation still uses its full startup worker pool until the queue drains.
+/// Suppress title input until the startup pipeline list has drained.
 pub fn holding_input() -> bool {
-    gate_menu_input(make::startup_active(), PHASE_WAIT_INSTALLED.load(Ordering::Acquire))
+    make::startup_active()
 }
 
 pub(crate) fn startup_active() -> bool {
@@ -1365,15 +1351,6 @@ pub(crate) use make::{
     avail_memory_headroom, drawn_preload_floor, recovering_preloads, resample_drawn_preloads,
 };
 pub use make::with_render_phase_preloads;
-
-#[test]
-fn only_a_working_render_phase_barrier_allows_input_during_startup() {
-    assert!(gate_menu_input(true, false));
-    assert!(!gate_menu_input(true, true));
-    for installed in [false, true] {
-        assert!(!gate_menu_input(false, installed));
-    }
-}
 
 /// Holds the calling title thread until every queued pipeline is made
 /// (`make::wait_until_all_made`).
@@ -1437,19 +1414,22 @@ pub fn drawn_shaders_to_prepare() -> std::collections::HashSet<String> {
     // Take the union of shaders from *uncovered* draws. A shared shader is
     // still useful if even one of its previously used pipelines is missing.
     let mut needed = std::collections::HashSet::new();
-    for item in created::list() {
-        let key = item.key();
-        if !drawn.contains(&key) {
-            continue;
+    created::visit_keys(&created::list(), |item, key, _| {
+        if !drawn.contains(key) {
+            return;
         }
         if hardware && manifest::mode() == manifest::Mode::On
-            && let Some(name) = manifest::expected(&key)
+            && let Some(name) = manifest::expected(key)
             && blobs::valid_payload(&name)
         {
-            continue;
+            return;
         }
-        needed.extend(item.shaders.into_iter().map(|(_, hash)| hash));
-    }
+        for (_, hash) in &item.shaders {
+            if !needed.contains(hash) {
+                needed.insert(hash.clone());
+            }
+        }
+    });
     needed
 }
 

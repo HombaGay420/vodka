@@ -84,6 +84,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_THIN_PRIORITY",
     "LARP_THIN_CORES",
     "LARP_THIN_THREADS",
+    "LARP_SMT_OFF_TUNING",
     "LARP_THIN_EARLY_PRIORITY",
     "LARP_THIN_LARGEST_FIRST",
     "LARP_THIN_TRACE_MS",
@@ -91,6 +92,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PSO_PREBIND",
     "LARP_BG_ECORES",
     "LARP_PIPELINE_BANNER",
+    "LARP_SCOPED_PSO_CACHE",
     // Scheduling and input switches do not change a PSO (hodenbaer #1201).
     "LARP_PIPELINE_WORKERS",
     "LARP_PIPELINE_RECOVERY",
@@ -107,6 +109,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB",
     "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
+    "LARP_GUARD_RT_DISPATCH",
     // Resource placement and which thread records the same command lists.
     "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -145,12 +148,18 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
     "LARP_WEATHER_FIX",
+    "LARP_RAIN_FIX",
     "LARP_VSYNC",
+    // Only dynamic sampler descriptors use this offset.
+    "LARP_MIP_BIAS",
+    "LARP_MAX_FPS",
     "LARP_NO_TEARING",
     "LARP_PERF_OVERLAY",
     "LARP_PANEL_SCALE",
+    "LARP_HDR_PAPER_WHITE",
     "LARP_OVERLAY_THEME",
     "LARP_DLSS_PRESET",
+    "LARP_FRAME_GENERATION_UI",
     "LARP_XESS_FG",
     // Frame pacing and memory reporting do not change pipeline descriptions.
     "LARP_FRAME_RATE",
@@ -159,6 +168,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // still participates in the identity by default.
     "LARP_MOUSE_RAW_THREAD",
     "LARP_INPUT_SCRIPT",
+    "LARP_CONTROLS",
     "LARP_CONTROLS",
     "LARP_PROMPTS",
     "LARP_MNK_BINDINGS",
@@ -169,6 +179,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DS_LIGHTBAR",
     "LARP_DS_TOUCHPAD",
     "LARP_DS_SDL",
+    "LARP_DUALSENSE",
     // Store entitlements, the DirectStorage cap and queue/thread layout.
     "LARP_OWNED",
     "LARP_DSTORAGE_CACHE_GB",
@@ -197,7 +208,32 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ALIAS_OWN",
     "LARP_ALIAS_WHOLE",
     "LARP_ALIAS_SHARE_MIN",
+    // SDK discovery paths do not change the title's pipeline descriptions.
+    "LARP_DLSS_PATH",
+    "LARP_DLSS_INT8_DIR",
+    "LARP_STREAMLINE_DIR",
+    "LARP_FSR_PATH",
+    "LARP_XESS_PATH",
     "LARP_LATEWARP_PATH",
+    // CPU scheduling, audio, streaming and promoted-stage cache knobs.
+    "LARP_DISABLE_ECOQOS",
+    "LARP_PROMOTED_STAGE_CACHE",
+    "LARP_TEXEVENT_THREADS",
+    "LARP_XMA_SIMD",
+    "LARP_SUBRENDER_LPT",
+    "LARP_SUBRENDER_FAST_POP",
+    "LARP_SUBRENDER_A2_FIRST",
+    "LARP_SUBRENDER_BOOST_PRIORITY",
+    "LARP_LPT_HOIST_DEP",
+    "LARP_LPT_DYNAMIC_POP",
+    "LARP_LIGHTING_SPLIT",
+    "LARP_LIGHTING_SPLIT_3WAY",
+    "LARP_LIGHTING_SPLIT_4WAY",
+    "LARP_LIGHTING_3WAY_SYNC",
+    "LARP_LIGHTING_BOOST",
+    "LARP_LIGHTING_PROF",
+    "LARP_P11_SPLIT",
+    "LARP_RT_PHASE_BOOST",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -301,8 +337,13 @@ pub(crate) fn load() {
         tracing::info!("pipeline warm manifest: off (LARP_WARM_MANIFEST)");
         return;
     }
+    // Select the adapter before choosing both the blob folder and the
+    // replacement identity used by the pipeline workers.
+    if super::blobs::dir().is_none() || crate::host::host().is_none() {
+        return;
+    }
     let Some(dir) = super::blobs::entries_dir() else {
-        tracing::debug!("pipeline warm manifest: off, the pipelines' blobs are not kept on disk");
+        tracing::debug!("pipeline warm manifest: off, no reusable pipeline blob folder");
         return;
     };
     let began = std::time::Instant::now();
@@ -368,10 +409,14 @@ pub(crate) fn mode() -> Mode {
 
 /// The blob's name the manifest has for the title pipeline with `key`.
 pub(crate) fn expected(key: &str) -> Option<String> {
+    expected_blob(key).map(|name| to_hex(&name))
+}
+
+/// The warm-up workers can query the disk index with these bytes directly.
+pub(super) fn expected_blob(key: &str) -> Option<[u8; 16]> {
     let loaded = MANIFEST.get()?;
     let key = hex16(key)?;
-    let name = *state(loaded).entries.get(&key)?;
-    Some(to_hex(&name))
+    state(loaded).entries.get(&key).copied()
 }
 
 /// The title pipeline with `key` was made, loaded or passed over under the
@@ -444,16 +489,16 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
 
 fn flush_loaded(loaded: &Loaded) -> Option<io::Result<usize>> {
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
-    let entries: Vec<([u8; 16], [u8; 16])> = {
+    let (count, mut bytes) = {
         let mut state = state(loaded);
         if !state.dirty {
             return None;
         }
         state.dirty = false;
-        state.entries.iter().map(|(k, v)| (*k, *v)).collect()
+        let entries = state.entries.iter().map(|(k, v)| (*k, *v));
+        (entries.len(), snapshot(&loaded.identity, entries))
     };
-    let count = entries.len();
-    let bytes = encode(&loaded.identity, entries);
+    finish_snapshot(&mut bytes);
     match write_whole(&loaded.path, &bytes) {
         Ok(()) => {
             loaded.trimmed.call_once(|| trim_manifests(&loaded.path));
@@ -498,19 +543,32 @@ fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
     Some(entries)
 }
 
-/// The file of `entries` (in sorted order, so that one content is one file).
-fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
-    entries.sort_unstable();
-    let mut bytes = Vec::with_capacity(HEADER + entries.len() * RECORD + blake3::OUT_LEN);
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(identity);
-    for (key, name) in entries {
-        bytes.extend_from_slice(&key);
-        bytes.extend_from_slice(&name);
+/// Copy the records directly into the file buffer while holding the state lock.
+/// Allocate the digest space now so we can finish the snapshot in place.
+fn snapshot(
+    identity: &[u8; IDENTITY],
+    entries: impl ExactSizeIterator<Item = ([u8; 16], [u8; 16])>,
+) -> Vec<u8> {
+    let end = HEADER + entries.len() * RECORD;
+    let mut bytes = vec![0; end + blake3::OUT_LEN];
+    bytes[..MAGIC.len()].copy_from_slice(MAGIC);
+    bytes[MAGIC.len()..HEADER].copy_from_slice(identity);
+    let (records, _) = bytes[HEADER..end].as_chunks_mut::<RECORD>();
+    for (record, (key, name)) in records.iter_mut().zip(entries) {
+        record[..16].copy_from_slice(&key);
+        record[16..].copy_from_slice(&name);
     }
-    let digest = blake3::hash(&bytes);
-    bytes.extend_from_slice(digest.as_bytes());
     bytes
+}
+
+/// Sort and hash after releasing the state lock. Reading each unique key
+/// as big-endian preserves the v2 byte order without comparing blob names.
+fn finish_snapshot(bytes: &mut [u8]) {
+    let (body, digest) = bytes.split_at_mut(bytes.len() - blake3::OUT_LEN);
+    let (records, tail) = body[HEADER..].as_chunks_mut::<RECORD>();
+    debug_assert!(tail.is_empty());
+    records.sort_unstable_by_key(|record| u128::from_be_bytes(*record.first_chunk().unwrap()));
+    digest.copy_from_slice(blake3::hash(body).as_bytes());
 }
 
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
@@ -577,19 +635,29 @@ fn hex16(text: &str) -> Option<[u8; 16]> {
     if digits.len() != 32 {
         return None;
     }
-    let nibble = |c: u8| match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        _ => None,
+    // Pipeline keys are lowercase. Mark every other byte invalid, then
+    // check the combined flag once after decoding both halves of each pair.
+    const NIBBLE: [u8; 256] = {
+        let mut table = [0xff; 256];
+        let mut i = 0;
+        while i < 16 {
+            table[b"0123456789abcdef"[i] as usize] = i as u8;
+            i += 1;
+        }
+        table
     };
     let mut bytes = [0u8; 16];
+    let mut seen = 0;
     for (byte, pair) in bytes.iter_mut().zip(digits.chunks_exact(2)) {
-        *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+        let hi = NIBBLE[usize::from(pair[0])];
+        let lo = NIBBLE[usize::from(pair[1])];
+        seen |= hi | lo;
+        *byte = (hi << 4) | lo;
     }
-    Some(bytes)
+    (seen < 16).then_some(bytes)
 }
 
-fn to_hex(bytes: &[u8; 16]) -> String {
+pub(super) fn to_hex(bytes: &[u8; 16]) -> String {
     use std::fmt::Write;
     bytes.iter().fold(String::with_capacity(32), |mut text, b| {
         let _ = write!(text, "{b:02x}");
@@ -661,9 +729,6 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
             return None;
         }
     };
-    // Key the same active shadow variant as the pipeline workers. Without a
-    // selected adapter there is no reliable replacement identity to reuse.
-    crate::host::host()?;
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
         exe,
@@ -795,6 +860,28 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
 mod tests {
     use super::*;
 
+    fn encode(identity: &[u8; IDENTITY], entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
+        let mut bytes = snapshot(identity, entries.into_iter());
+        finish_snapshot(&mut bytes);
+        bytes
+    }
+
+    #[test]
+    fn checkpoint_sorts_by_the_full_key_and_preserves_key_name_pairs() {
+        let identity = [7; IDENTITY];
+        let entries = (0..513u32).rev().map(|n| {
+            let key = u128::from(n);
+            (key.to_be_bytes(), (!key).to_be_bytes())
+        });
+        let mut bytes = snapshot(&identity, entries);
+        finish_snapshot(&mut bytes);
+        let decoded = decode(&bytes, &identity).unwrap();
+        assert_eq!(decoded.len(), 513);
+        for key in 0..513u128 {
+            assert_eq!(decoded[&key.to_be_bytes()], (!key).to_be_bytes());
+        }
+    }
+
     fn parts() -> Parts {
         Parts {
             dir: b"F:/cache/pipelines/blobs".to_vec(),
@@ -853,16 +940,31 @@ mod tests {
             "LARP_UPLOAD_ARENA_SHARED", "LARP_UPLOAD_ARENA_AHEAD", "LARP_HEAP_GROW_ONE", "LARP_UPLOAD_HEAP_RETAIN",
             "LARP_ASYNC_RESIDENT", "LARP_MIPS_READ_POOL", "LARP_TEXTURE_ALLOC_INFO_CACHE", "LARP_TEXHEAP_FAST_SEARCH",
             "LARP_CARD_HEAP_MB", "LARP_TEX_BLOCK_MB", "LARP_COMPACT_TIMING", "LARP_COMPACT_TEXTURES",
-            "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
+            "LARP_SMT_OFF_TUNING", "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_HIDE_PIPELINE_BANNER",
-            "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_VSYNC", "LARP_NO_TEARING", "larp_log", "PATH", "LARPX",
+            "LARP_LOG_HITCH_DETAIL",
+            "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_RAIN_FIX", "LARP_VSYNC", "LARP_NO_TEARING", "larp_log", "PATH", "LARPX",
+            "LARP_FRAME_GENERATION_UI",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
         assert_eq!(names, [&b"LARP_PRELOADX"[..], b"LARP_SHADER_REPLACE", b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
+    }
+
+    #[test]
+    fn launcher_worker_limits_reuse_the_same_warm_entries() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for limit in 1..=8 {
+            let mut changed = base.clone();
+            let setting = (OsString::from("LARP_PIPELINE_WORKERS"), OsString::from(format!("limit:{limit}")));
+            changed.env.extend(blob_env([setting].into_iter()));
+            let entries = decode(&bytes, &changed.identity()).expect("worker count only changes scheduling");
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
     }
 
     #[test]
@@ -875,21 +977,25 @@ mod tests {
             decode(&bytes, &changed.identity())
         };
         for key in [
+            "LARP_HDR_PAPER_WHITE", "LARP_MAX_FPS",
             "LARP_NO_TEARING", "LARP_PERF_OVERLAY", "LARP_PANEL_SCALE", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET",
-            "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
+            "LARP_XESS_FG", "Larp_Input_Script", "LARP_CONTROLS", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_DSTORAGE_PRIORITY",
             "LARP_SUBRENDER_WORKERS", "LARP_ADAPTIVE_MIP_LIMITS",
             "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB", "LARP_RECORD_PRIORITY", "LARP_TEXTURE_AT_CACHE",
             "LARP_TITLE_PRIORITY_MAX", "LARP_AUDIO_LOGICAL_CAP", "LARP_AUDIO_TIMING",
-            "LARP_MIXER_CADENCE", "LARP_PIPELINE_RECOVERY",
+            "LARP_MIXER_CADENCE", "LARP_PIPELINE_RECOVERY", "LARP_RAIN_FIX",
+            "LARP_SCOPED_PSO_CACHE",
             "LARP_PIPELINE_WORKERS", "LARP_IN_WORLD_PIPELINE_WORKERS", "LARP_PRELOAD_THREADS", "LARP_PRELOAD_CPU",
             "LARP_CONTROLS", "LARP_NV_COMPILER_PRIO", "LARP_LAZY_PIPELINES", "LARP_LAZY_DRAWN_REPLAY",
-            "LARP_CUT_PSO_PRELOAD", "LARP_WARM_SIBLINGS",
+            "LARP_CUT_PSO_PRELOAD", "LARP_PRELOAD_MESH_PAIRS", "LARP_WARM_SIBLINGS",
             "LARP_DATA_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD", "LARP_AMD_FAST_FP",
             "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS",
             "LARP_DLSS_BIAS_MASK", "LARP_ALIAS_SHARE", "LARP_ALIAS_OWN", "LARP_ALIAS_WHOLE", "LARP_ALIAS_SHARE_MIN",
+            "LARP_GUARD_RT_DISPATCH",
             "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
+            "LARP_MIP_BIAS",
             "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB", "LARP_INFLATE_CACHE_MB", "LARP_INFLATE_STATS", "LARP_ARENA_KEEP",
             "LARP_CAPTURE", "LARP_CAPTURE_FULLRES", "LARP_CAPTURE_WORLD", "LARP_CAPTURE_WORLD_EVERY",
             "LARP_CAPTURE_FRAMES",
@@ -898,19 +1004,31 @@ mod tests {
             "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND",
             "LARP_FRAME_RATE", "LARP_MEM_LOG", "LARP_LOG_FILE",
             "LARP_TRANSITION_RUNS", "LARP_COALESCE_LIST_BARRIERS",
+            "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_XESS_PATH",
+            "LARP_DLSS_INT8_DIR", "LARP_STREAMLINE_DIR", "LARP_DUALSENSE",
             "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS",
+            "LARP_DISABLE_ECOQOS", "LARP_PROMOTED_STAGE_CACHE",
+            "LARP_TEXEVENT_THREADS", "LARP_XMA_SIMD",
+            "LARP_SUBRENDER_LPT", "LARP_SUBRENDER_FAST_POP", "LARP_SUBRENDER_A2_FIRST",
+            "LARP_SUBRENDER_BOOST_PRIORITY",
+            "LARP_LPT_HOIST_DEP", "LARP_LPT_DYNAMIC_POP",
+            "LARP_LIGHTING_SPLIT", "LARP_LIGHTING_SPLIT_3WAY", "LARP_LIGHTING_SPLIT_4WAY",
+            "LARP_LIGHTING_3WAY_SYNC", "LARP_LIGHTING_BOOST", "LARP_LIGHTING_PROF",
+            "LARP_P11_SPLIT", "LARP_RT_PHASE_BOOST",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
         for key in [
-            "LARP_INPUT_SCRIPT_2", "LARP_DS_UNKNOWN", "LARP_MIP_BIAS", "LARP_SHADER_REPLACE", "LARP_DLSS_INT8",
+            "LARP_INPUT_SCRIPT_2", "LARP_DS_UNKNOWN", "LARP_MIP_BIAS_2", "LARP_SHADER_REPLACE", "LARP_DLSS_INT8",
             "LARP_MODS_DIR", "LARP_NO_MODS", "LARP_MNK",
             "LARP_CAPTURE_UNKNOWN", "LARP_CAPTURE_WORLD_UNKNOWN", "LARP_CAPTUREX",
             "LARP_REPLAY_UNKNOWN", "LARP_TABLE_REPLAY_UNKNOWN",
+            "LARP_FSR_PATH_EXTRA", "LARP_STREAMLINE_DIR_EXTRA", "LARP_DUALSENSE_UNKNOWN",
             "LARP_MIXER_CADENCE_UNKNOWN", "LARP_PIPELINE_RECOVERY_UNKNOWN",
             "LARP_FRAME_RATE_UNKNOWN", "LARP_MEM_LOG_UNKNOWN",
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
+            "LARP_ANISOTROPY",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
         }
@@ -1160,6 +1278,24 @@ mod tests {
         check_invalid(body.clone());
         body[HEADER..HEADER + 16].copy_from_slice(&name(5));
         check_invalid(body);
+    }
+
+    #[test]
+    fn every_hex_position_rejects_noncanonical_digits() {
+        for at in 0..32 {
+            for digit in 0..=127u8 {
+                let mut text = [b'0'; 32];
+                text[at] = digit;
+                let parsed = hex16(std::str::from_utf8(&text).unwrap());
+                let expected = b"0123456789abcdef".iter().position(|&b| b == digit).map(|n| {
+                    let mut bytes = [0; 16];
+                    bytes[at / 2] = if at % 2 == 0 { (n as u8) << 4 } else { n as u8 };
+                    bytes
+                });
+                assert_eq!(parsed, expected, "byte {digit} at {at}");
+            }
+        }
+        assert_eq!(hex16(&"é".repeat(16)), None);
     }
 
     #[test]

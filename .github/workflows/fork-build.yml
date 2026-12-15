@@ -1,0 +1,50 @@
+# Fork-only: builds the portable Windows release of the integration branch
+# and publishes it as a pre-release of this fork, so the zip can be unpacked
+# over an existing VODKA folder.
+name: Fork build
+
+on:
+  push:
+    branches: [integration/all-prs]
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.repository != 'skuza-oss/vodka'
+    runs-on: windows-2025
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install pnpm
+        run: npm install --global pnpm@11.21.0
+      - name: Build portable release
+        run: .\scripts\build-release.ps1 -SkipInstaller
+      - name: Publish pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $sha = '${{ github.sha }}'.Substring(0, 12)
+          $tag = "integration-$sha"
+          $zips = @(Get-ChildItem -LiteralPath dist -Filter *.zip | ForEach-Object FullName)
+          if (-not $zips) { throw 'No zip in dist.' }
+          gh release create $tag @zips --repo '${{ github.repository }}' --target '${{ github.sha }}' --prerelease `
+            --title "Integration build $sha" `
+            --notes "Portable Windows build of integration/all-prs at $sha (all open PRs of HombaGay420 and hodenbaer on upstream main)."
+          if ($LASTEXITCODE -ne 0) { throw 'gh release create failed.' }

@@ -878,6 +878,8 @@ pub(crate) struct HostPipeline {
     pub(crate) pso_unk: Option<windows::core::IUnknown>,
     pub(crate) root_unk: Option<windows::core::IUnknown>,
     /// Vertex, then pixel stage, or the compute stage.
+    /// At least one stage needs the descriptor list or promoted table context.
+    pub(crate) uses_lists: bool,
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
@@ -904,6 +906,9 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Any translated stage can store to a buffer. Indirect draws use this
+    /// to invalidate cached arguments after recording the command.
+    pub(crate) any_stage_stores: bool,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
 }
@@ -988,15 +993,17 @@ impl HostPipeline {
             _ => None,
         };
         // Each stage, and whether it runs its program's quad mask variant.
-        let stages = if let Some(cs) = compute {
-            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
+        // The quad stage fills an absent pixel slot, so the common
+        // compute and graphics paths both fit in two inline entries.
+        let stages: smallvec::SmallVec<[_; 2]> = if let Some(cs) = compute {
+            smallvec::smallvec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
         } else {
             let first = match (mesh, find("vertex")) {
                 (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
                 (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
-            let mut stages = vec![first];
+            let mut stages: smallvec::SmallVec<[_; 2]> = smallvec::smallvec![first];
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad)));
             stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
             stages
@@ -1021,7 +1028,7 @@ impl HostPipeline {
         for &(s, _, quad) in &stages {
             translation(s, quad, fallback, lean)?;
         }
-        let mut dxils: Vec<Option<Arc<[u8]>>> =
+        let mut dxils: smallvec::SmallVec<[_; 2]> =
             stages.iter().map(|&(s, _, quad)| s.dxil_bytes_for(quad, fallback, lean)).collect();
         if dxils.iter().any(Option::is_none) {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
@@ -1095,7 +1102,7 @@ impl HostPipeline {
         let mut samplers = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places: Vec<u8> = Vec::new();
-        let mut bound = Vec::new();
+        let mut bound = Vec::with_capacity(stages.len());
         for &(shader, visibility, quad) in &stages {
             let translated = translation(shader, quad, fallback, lean)?;
             let t = &translated.host;
@@ -1464,8 +1471,16 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
-            places.extend(super::samplers::places(&host.device, &t.static_samplers));
-            for (n, s) in t.static_samplers.iter().enumerate() {
+            // Match dynamic sampler eligibility across stages. Keep authored
+            // replacement shader bindings intact.
+            let level = if !translated.replaced && !t.static_samplers.is_empty() {
+                crate::sampler::anisotropy()
+            } else {
+                0
+            };
+            let effective = super::samplers::filtered(&t.static_samplers, level);
+            places.extend(super::samplers::places(&host.device, &effective));
+            for (n, s) in effective.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
@@ -1484,6 +1499,13 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        let uses_lists = bound.iter().any(|s| {
+            s.plan.lists
+                || !s.promoted_table_srvs.is_empty()
+                || s.promoted_bundle.is_some()
+                || !s.promoted_table_uavs.is_empty()
+                || s.promoted_uav_bundle.is_some()
+        });
         let has_pixel = stages.iter().any(|&(_, vis, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
         let zero_gs_rect = compute.is_none()
             && mesh.is_none()
@@ -1631,6 +1653,7 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
+                uses_lists,
                 stages: bound,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
@@ -1642,6 +1665,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                any_stage_stores,
                 group_base,
             });
         }
@@ -1698,6 +1722,7 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
+                uses_lists,
                 stages: bound,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
@@ -1709,6 +1734,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                any_stage_stores,
                 group_base: None,
             });
         }
@@ -1846,6 +1872,7 @@ impl HostPipeline {
             root,
             pso_unk,
             root_unk,
+            uses_lists,
             stages: bound,
             name: format!("{shaders:?}").into(),
             slots: if zero_gs_rect { 0 } else { g.slots() },
@@ -1862,6 +1889,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            any_stage_stores,
             group_base: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
@@ -2536,7 +2564,23 @@ mod tests {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
         ];
-        let flags = root_flags(false, true, true, false, true);
+        let mut flags = root_flags(false, true, true, false, true);
+        // The test executable uses the system serializer. Older Windows 10
+        // versions support mesh visibility but reject SM 6.6 heap indexing.
+        // Probe those two flags alone so an invalid mesh layout still fails.
+        let heap_flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+        let probe = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { Flags: heap_flags, ..Default::default() },
+            },
+        };
+        // SAFETY: the empty signature has no parameter or sampler pointers to follow.
+        if let Err(e) = unsafe { D3D12SerializeVersionedRootSignature(&probe, &mut None, None) } {
+            assert_eq!(e.code(), windows::Win32::Foundation::E_INVALIDARG);
+            flags &= !heap_flags;
+        }
         let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
             Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
             Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {

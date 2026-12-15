@@ -1,11 +1,12 @@
 import { backendText } from '../backend-text'
-import { icons, segmentedTitleControls } from '../controls'
+import { friendlyDescriptions, icons, segmentedTitleControls } from '../controls'
 import { updateFrameMetrics } from '../frameMetrics'
 import { graphicsPresets, matchesPreset, presetOverrides } from '../graphics-presets'
 import { getLanguage, t } from '../i18n'
 import {
   compactGpuName,
   displayChoice,
+  dlaaMemoryHint,
   el,
   formatBytes,
   formatDuration,
@@ -50,8 +51,12 @@ function updateShaderDrawer(): void {
   const result = el('shader-result')
   const summary = el('shader-result-text')
   if (result && summary) {
-    result.hidden = !state.shaderResult || !!state.process?.active || (state.firstRunPending && state.shaderResult.interrupted)
-    if (state.shaderResult) summary.textContent = state.shaderStats.summary(state.shaderResult.interrupted, t, getLanguage())
+    const last = state.shaderResult
+    // A completed modern report belongs to the same inputs as the ready badge.
+    // Keep failure details and legacy summaries available for diagnosis.
+    const stale = last && !last.interrupted && state.shaderStats.newlyTranslated != null && !shadersReady()
+    result.hidden = !last || !!state.process?.active || (state.firstRunPending && last.interrupted) || !!stale
+    summary.textContent = last && !result.hidden ? state.shaderStats.summary(last.interrupted, t, getLanguage()) : ''
   }
   const drawer = el('shader-drawer')
   const show = !!state.process?.active && state.process.kind === 'shaders'
@@ -208,7 +213,9 @@ function renderQuickGraphicsInner(): string {
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
   const gen = settingValue('frame_generator')
-  const generatorDisabled = getFieldDimState('frame_generator').disabled
+  const generator = getFieldDimState('frame_generator')
+  const generatorDisabled = generator.disabled
+  const inactive = up === 'off' && fg !== 'off' && fg !== 'default'
   const preset = renderPresetRow()
   const pins = state.config.linux?.pins
   const pinned = t('Pinned in Settings → Game & Launcher')
@@ -234,14 +241,14 @@ function renderQuickGraphicsInner(): string {
       ]))}
     ${row(t('Resolution'), '', renderResolutionSelectHtml('quick-resolution'))}
     ${row(t('Upscaler'), pins?.upscaler || pins?.upscaler_mode ? pinned : displayChoice('upscaler_mode') !== settingValue('upscaler_mode') && up !== 'off'
-      ? t('DLAA is unavailable with these settings. Using Quality.') : '',
+      ? t('DLAA is unavailable with these settings. Using Quality.') : t(dlaaMemoryHint() ?? ''),
       renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler) +
         renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'),
       up === 'xess' && !wantsXessFg ? runtimeNote('xess') : '')}
-    ${row(t('Frame generation'), pins?.frame_generation ? pinned : '',
+    ${row(t('Frame generation'), pins?.frame_generation ? pinned : inactive ? generator.offHint ?? '' : '',
       renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) + generatorSelect(generatorDisabled),
       wantsXessFg ? runtimeNote('xess') : runtimeNote('dlss'))}
-    ${row(t('FPS cap'), pins?.frame_rate ? pinned : '', renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate))}
+    ${row(t('FPS cap'), pins?.frame_rate ? pinned : t(friendlyDescriptions.frame_rate), renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate))}
   </div>`
 }
 

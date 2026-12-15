@@ -1,6 +1,6 @@
 //! D3D12 direct ABI from larpcity/larp#3157 (31cad6e), by @Git-Uzair
 //! and @morphberry, for @clshortfuse's openNR compatibility builds.
-use super::{Calls, Compatibility, OUT_OF_DATE, Parameters, UNVERIFIED, UPDATE, caller, succeeded};
+use super::{Calls, Compatibility, OUT_OF_DATE, Parameters, UPDATE, caller, succeeded};
 use crate::dlss::{NGX_VERSION_API, Ngx, Params, export};
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -85,11 +85,15 @@ impl Session {
         let n = unsafe { GetModuleFileNameW(module, loaded.as_mut_ptr(), loaded.len() as u32) }
             as usize;
         if n == 0 || n >= loaded.len() {
-            return Err(UNVERIFIED.into());
+            return Err(super::unverified(
+                "loaded module path",
+                Some(std::io::Error::last_os_error()),
+            )
+            .into());
         }
         let actual = PathBuf::from(OsString::from_wide(&loaded[..n]));
         if !super::same_location(&compat.path, &actual) {
-            return Err(UNVERIFIED.into());
+            return Err(super::unverified("loaded module location differs", None).into());
         }
         compat.copy.recheck(&actual)?;
 

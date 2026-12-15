@@ -6,6 +6,8 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, modules, statements } from './launcher-source.mjs'
 import {
+  lowVramDlaa,
+  upscalingTabFields, titleSwitchOff,
   launchFields, dualsenseFields, advancedEngineFields, graphicsTabFields, friendlyDescriptions, allowsNative, renderDimensions, segmentedTitleControls,
   advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions, autoPadLayoutControl, pathsReady,
 } from '../src/controls.ts'
@@ -32,6 +34,7 @@ test('Windows display language, regional aliases and manual overrides', async ()
     ['zh-HK', 'zh-TW'], ['zh-Hans-HK', 'zh-CN'], ['zh-Hant', 'zh-TW'], ['xx', 'en'],
   ]) assert.equal(systemLocale([tag]), expected)
   assert.equal(systemLocale(['?', 'ko-KR']), 'ko')
+  assert.equal(systemLocale(['ja-JP']), 'ja')
   assert.equal(await setLanguage('auto', 'ar-EG'), 'auto')
   assert.deepEqual(document.documentElement, { lang: 'ar', dir: 'rtl' })
   assert.match(t('Play'), /\p{Script=Arabic}/u)
@@ -54,6 +57,29 @@ test('Game Default labels only the upscaler and preserves the saved off value', 
   assert.equal(renderDimensions('series-s', 'default', 'native', button('upscaler').value, true), '')
 })
 
+test('the 8 GiB DLAA hint follows only active native DLSS on NVIDIA', async () => {
+  const gib = 2 ** 30
+  for (const upscaler of ['dlss', 'default']) {
+    assert.ok(lowVramDlaa(8 * gib, true, upscaler, 'native'))
+    assert.ok(lowVramDlaa(6 * gib, true, upscaler, 'native'))
+  }
+  for (const input of [
+    [8 * gib + 1, true, 'dlss', 'native'],
+    [undefined, true, 'dlss', 'native'],
+    [0, true, 'dlss', 'native'],
+    [8 * gib, true, 'dlss', 'quality'],
+    [8 * gib, true, 'off', 'native'],
+    [8 * gib, true, 'fsr', 'native'],
+    [8 * gib, false, 'default', 'native'],
+  ]) assert.equal(lowVramDlaa(...input), false, JSON.stringify(input))
+  const text = 'DLAA can increase video memory pressure on this GPU. Try Quality if the game stutters.'
+  for (const code of languages) {
+    await setLanguage(code, null)
+    assert.notEqual(t(text), text, code)
+  }
+  await setLanguage('en', null)
+})
+
 test('Series S native mode matches supported DLSS output sizes', () => {
   for (const mode of ['dlss', 'default']) {
     for (const size of ['default', '1280x720', '1280x800', '1664x936', '1680x1050', '1920x1080', '1920x1200', '2560x1440']) assert.ok(allowsNative('series-s', size, mode, true))
@@ -62,6 +88,15 @@ test('Series S native mode matches supported DLSS output sizes', () => {
   for (const mode of ['fsr', 'xess', 'off']) assert.ok(!allowsNative('series-s', '1280x720', mode, true))
   assert.ok(!allowsNative('series-s', '1280x720', 'default', false))
   assert.ok(allowsNative('series-x', '3840x2160', 'dlss', true))
+})
+
+test('FSR preview keeps exact Native AA dimensions only on Series X', () => {
+  for (const backend of ['fsr', 'default']) {
+    assert.equal(renderDimensions('series-x', '1920x1080', 'native', backend, false), '1920×1080')
+    assert.equal(renderDimensions('series-s', '1920x1080', 'native', backend, false), '1280×720')
+  }
+  assert.equal(renderDimensions('series-x', '1920x1080', 'ultra quality', 'fsr', true), '1472×832')
+  assert.equal(renderDimensions('series-x', '1920x1080', 'native', 'xess', true), '1920×1072')
 })
 
 test('DLSS preview follows the output resolution on both profiles', () => {
@@ -74,6 +109,8 @@ test('DLSS preview follows the output resolution on both profiles', () => {
   assert.equal(renderDimensions('series-s', '3440x1440', 'balanced', 'dlss', true), '2000×832')
   assert.equal(renderDimensions('series-s', '3440x1440', 'native', 'dlss', true), '2288×960')
   assert.equal(renderDimensions('series-x', '3440x1440', 'native', 'dlss', true), '3440×1440')
+  assert.equal(renderDimensions('series-x', '2560x1080', 'native', 'dlss', true), '2560×1080')
+  assert.equal(renderDimensions('series-s', '2560x1080', 'native', 'dlss', true), '1712×720')
   assert.equal(renderDimensions('series-x', '3440x1440', 'performance', 'dlss', true), '1728×720')
   assert.equal(renderDimensions('series-s', '2560x1440', 'balanced', 'dlss', true), '1488×832')
   assert.equal(renderDimensions('series-s', 'default', 'native', 'default', true), '1920×1080')
@@ -82,6 +119,66 @@ test('DLSS preview follows the output resolution on both profiles', () => {
   assert.equal(renderDimensions('series-x', 'default', 'native', 'dlss', true), '3840×2160')
   assert.equal(renderDimensions('series-s', 'default', 'performance', 'fsr', true), '960×544')
   assert.equal(renderDimensions('series-s', 'default', 'performance', 'off', true), '')
+})
+
+test('Graphics exposes only supported anisotropy levels and keeps texture mip bias', async () => {
+  const field = launchFields.find(f => f.key === 'anisotropy')
+  assert.equal(graphicsTabFields.filter(key => key === field.key).length, 1)
+  assert.equal(field.control, 'select')
+  assert.deepEqual(field.choices, [['default', 'Default'], ['2', '2×'], ['4', '4×'], ['8', '8×'], ['16', '16×']])
+  function launchFieldState(launch) {
+    const names = ['renderLaunchFieldRow', 'getFieldDimState', 'isLaunchModified', 'handleLaunchInput', 'launchChoiceLabel']
+    const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+    const config = { launch }
+    const state = {
+      config, boot: { defaultLaunch: { ...config.launch } }, launchFields, getLanguage,
+      t, esc, tx: (...args) => esc(t(...args)), icons: {},
+      HTMLInputElement: class {}, isNvidiaGpu: () => false, settingValue: () => 'default',
+      setLaunchOptionValue(key, value) { config.launch[key] = value },
+    }
+    runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+    return state
+  }
+  const state = launchFieldState({ anisotropy: 'default', mipBias: -0.5 })
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') assert.notEqual(t(field.label), field.label, code)
+    for (const [value, label] of field.choices) {
+      state.handleLaunchInput({ value, reportValidity: () => true }, field.key)
+      const html = state.renderLaunchFieldRow(field)
+      assert.match(html, /<select [^>]*data-option="anisotropy">/)
+      assert.ok(html.includes('LARP_ANISOTROPY'), code)
+      assert.ok(html.includes('<option value="' + value + '" selected>' + esc(t(label)) + '</option>'), code)
+      assert.deepEqual(state.config.launch, { anisotropy: value, mipBias: -0.5 })
+    }
+  }
+})
+
+test('rendering thread choices save numeric overrides and return to Auto', async () => {
+  const key = 'subrenderWorkers'
+  const field = launchFields.find(f => f.key === key)
+  assert.deepEqual(field.choices.map(([id]) => id), ['0', '5', '6', '7', '8'])
+  const names = ['renderLaunchFieldRow', 'getFieldDimState', 'launchChoiceLabel', 'isLaunchModified',
+    'handleLaunchInput', 'setLaunchOptionValue']
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const config = { launch: { [key]: 0 } }
+  const state = {
+    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, dualsenseFields,
+    getLanguage, t, esc, tx: (...args) => esc(t(...args)), icons: {}, HTMLInputElement: class {},
+    isNvidiaGpu: () => false, settingValue: () => 'default', refreshSettingsViewPreservingFocus() {},
+    saveConfig: async () => {},
+  }
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    for (const value of ['5', '6', '7', '8', '0']) {
+      state.handleLaunchInput({ value, reportValidity: () => true }, key)
+      assert.equal(config.launch[key], Number(value))
+      assert.equal(state.isLaunchModified(key), value !== '0')
+      const label = t(value === '0' ? 'Auto' : value)
+      assert.ok(state.renderLaunchFieldRow(field).includes(`<option value="${value}" selected>${esc(label)}</option>`), code)
+    }
+  }
 })
 
 test('PlayStation input uses one localized select and preserves effects while SDL is selected', async () => {
@@ -150,6 +247,68 @@ test('Graphics groups the F9 size with its switch and translates both the label 
     const catalog = (await import('../src/locales/' + code + '.ts')).default
     assert.ok(catalog['Performance overlay size'], code)
     assert.ok(catalog[friendlyDescriptions.panel_scale]?.includes('F9'), code)
+  }
+})
+
+test('PC Setup localizes independent GPU warnings while keeping the device name', async () => {
+  const warning = 'This GPU reports no mesh shaders. Parts of the world may be invisible.'
+  const dxr = 'This GPU lacks DXR 1.1. Some surfaces may appear dark.'
+  const radeon = 'AMD Radeon (Experimental)'
+  assert.ok(read('../src-tauri/src/platform/windows/checks.rs').includes(JSON.stringify(warning)))
+  assert.ok(read('../src-tauri/src/platform/windows/checks.rs').includes(JSON.stringify(dxr)))
+  const adapter = 'AMD Radeon RX 5700 XT · 8 GB VRAM · '
+  for (const code of languages) {
+    await setLanguage(code, null)
+    const catalog = (await import('../src/locales/' + code + '.ts')).default
+    assert.ok(catalog[warning]?.trim(), code)
+    assert.ok(catalog[dxr]?.trim(), code)
+    for (const notes of [[warning], [dxr], [warning, dxr], [radeon, dxr]]) {
+      assert.equal(backendText(adapter + notes.join(' · ')), adapter + notes.map(note => catalog[note]).join(' · '), code)
+    }
+  }
+})
+
+test('Frame Warp and reach show localized requirements and preserve degree choices', async () => {
+  const warp = { key: 'frame_warp', label: 'Reflex 2 Frame Warp' }
+  const reach = { key: 'frame_warp_reach', label: 'Frame Warp reach', defaultDetail: '1.9', choices: ['1.0', '1.5', '1.9', '2.5', '3.0', '4.0'] }
+  assert.equal(upscalingTabFields[upscalingTabFields.indexOf(warp.key) + 1], reach.key)
+  const names = ['renderTitleSettingRow', 'getFieldDimState', 'formatChoiceLabel']
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const values = { upscaler: 'fsr', frame_generation: '2x' }
+  const value = key => values[key] ?? 'default'
+  const state = {
+    config: { launch: {} }, isNvidiaGpu: () => true, settingValue: value, displayChoice: value,
+    isTitleModified: () => false, isBinarySwitchDef: () => false, percentageKeys: new Set(),
+    titleSwitchOff, segmentedTitleControls, friendlyDescriptions, TITLE_CASE: {}, icons: {},
+    t, esc, tx: (...args) => esc(t(...args)), renderSwitch,
+  }
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  const hint = 'Frame Warp with Frame Generation requires DLSS Frame Generation.'
+  for (const code of languages) {
+    await setLanguage(code, null)
+    values.frame_generator = 'xess'
+    const blocked = state.renderTitleSettingRow(warp)
+    assert.match(blocked, /data-title-switch="frame_warp"[^>]* disabled>/, code)
+    assert.notEqual(t(hint), hint, code)
+    assert.ok(blocked.includes(esc(t(hint))) && t(hint).includes('DLSS'), code)
+
+    values.frame_generator = 'dlss'
+    const enabled = state.renderTitleSettingRow(warp)
+    assert.doesNotMatch(enabled, /data-title-switch="frame_warp"[^>]* disabled>/, code)
+    const description = t(friendlyDescriptions.frame_warp)
+    assert.notEqual(description, friendlyDescriptions.frame_warp, code)
+    assert.ok(enabled.includes(esc(description)), code)
+    for (const term of ['RTX', 'nvngx_latewarp.dll', 'DLSS', 'FSR', 'XeSS']) assert.ok(description.includes(term), code)
+
+    values.frame_warp = 'on'
+    const row = state.renderTitleSettingRow(reach)
+    assert.ok(row.includes(esc(t(reach.label))), code)
+    const help = t(friendlyDescriptions.frame_warp_reach)
+    assert.notEqual(help, friendlyDescriptions.frame_warp_reach, code)
+    assert.ok(row.includes(esc(help)) && help.includes('NGX') && /1[.,]9°/.test(help), code)
+    assert.ok(row.includes(esc(t('Auto ({0})', '1.9'))), code)
+    for (const choice of reach.choices) assert.ok(row.includes('<option value="' + choice + '">'), code)
+    delete values.frame_warp
   }
 })
 
@@ -233,6 +392,34 @@ test('shader preparation modes are available in Advanced and use translated labe
   }
 })
 
+test('shader threads use a localized optional number, independent of rendering threads', async () => {
+  const field = launchFields.find(f => f.key === 'shaderWorkers')
+  assert.equal(advancedEngineFields.filter(key => key === field.key).length, 1)
+  const names = ['renderLaunchFieldRow', 'getFieldDimState', 'isLaunchModified', 'handleLaunchInput']
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const config = { launch: { shaderWorkers: null, subrenderWorkers: 6 } }
+  const state = {
+    config, boot: { defaultLaunch: { ...config.launch } }, launchFields,
+    t, esc, tx: (...args) => esc(t(...args)), icons: {},
+    HTMLInputElement: class {}, isNvidiaGpu: () => false, settingValue: () => 'default',
+    setLaunchOptionValue(key, value) { config.launch[key] = value },
+  }
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  const input = Object.assign(new state.HTMLInputElement(), { type: 'number', reportValidity: () => true })
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    const html = state.renderLaunchFieldRow(field)
+    assert.match(html, /type="number" data-option="shaderWorkers"\s+value=""\s+min="1"\s+max="8"\s+step="1"/)
+    assert.ok(html.includes('placeholder="' + esc(t('Auto')) + '"'), code)
+    for (const n of [1, 8, null]) {
+      input.value = n == null ? '' : String(n)
+      input.valueAsNumber = n ?? NaN
+      state.handleLaunchInput(input, field.key)
+      assert.deepEqual(config.launch, { shaderWorkers: n, subrenderWorkers: 6 })
+    }
+  }
+})
+
 test('segmented controls translate visible labels without changing stored values', async () => {
   const groups = [
     ...Object.entries(segmentedTitleControls).map(([key, options]) => ['setting', key, options]),
@@ -254,6 +441,49 @@ test('segmented controls translate visible labels without changing stored values
       }
     }
   }
+})
+
+test('auto-soft keeps the manual launcher bias visible and inactive without changing the title setting', async () => {
+  const auto = launchFields.find(f => f.key === 'autoMipBias')
+  const manual = launchFields.find(f => f.key === 'mipBias')
+  assert.equal(auto.control, 'toggle')
+  assert.equal(manual.placeholder, 'Default')
+  assert.equal(advancedEngineFields.filter(key => key === auto.key).length, 1)
+  assert.equal(advancedEngineFields[advancedEngineFields.indexOf(auto.key) + 1], manual.key)
+  function launchFieldState(launch) {
+    const names = ['renderLaunchFieldRow', 'getFieldDimState', 'isLaunchModified', 'handleLaunchInput', 'launchChoiceLabel']
+    const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+    const config = { launch }
+    const state = {
+      config, boot: { defaultLaunch: { ...config.launch } }, launchFields, getLanguage, renderSwitch,
+      t, esc, tx: (...args) => esc(t(...args)), icons: {},
+      HTMLInputElement: class {}, isNvidiaGpu: () => false, settingValue: () => 'default',
+      setLaunchOptionValue(key, value) { config.launch[key] = value },
+    }
+    runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+    return state
+  }
+  const state = launchFieldState({ autoMipBias: false, mipBias: -0.5 })
+  const toggle = Object.assign(new state.HTMLInputElement(), { type: 'checkbox', reportValidity: () => true })
+  const number = Object.assign(new state.HTMLInputElement(), { type: 'number', value: '', reportValidity: () => true })
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') assert.notEqual(t(auto.description), auto.description, code)
+    assert.ok(state.renderLaunchFieldRow(auto).includes('auto-soft'), code)
+    for (const checked of [true, false]) {
+      toggle.checked = checked
+      state.handleLaunchInput(toggle, auto.key)
+      const row = state.renderLaunchFieldRow(manual)
+      assert.match(row, /data-option="mipBias"\s+value="-0\.5"/)
+      assert.equal(/<input\b[^>]* disabled>/.test(row), checked, code)
+      assert.equal(/<button\b[^>]* disabled>/.test(row), checked, code)
+      assert.equal(state.getFieldDimState('manual_mip_bias').disabled, false)
+      if (checked) state.handleLaunchInput(number, manual.key)
+      assert.deepEqual(state.config.launch, { autoMipBias: checked, mipBias: -0.5 })
+    }
+  }
+  state.handleLaunchInput(number, manual.key)
+  assert.equal(state.config.launch.mipBias, null)
 })
 
 test('DLSS choices preserve model letters, precision and sparsity in every language', async () => {
@@ -319,7 +549,13 @@ function requiredMessages() {
     scan(root)
   }
   for (const match of settings.matchAll(/(?:label: |untested\("[^"]+", )"([^"]+)"/g)) required.add(match[1])
+  const filterValidation = "Choose Default, 2×, 4×, 8× or 16× for anisotropic filtering."
+  assert.ok(read('../src-tauri/src/config.rs').includes(JSON.stringify(filterValidation)))
+  required.add(filterValidation)
   for (const match of read('../src-tauri/src/runtimes.rs').matchAll(/detail: "([^"]+)"/g)) required.add(match[1])
+  const workerValidation = "Choose 1 to 8 shader threads or leave blank for Auto."
+  assert.ok(read('../src-tauri/src/config.rs').includes(JSON.stringify(workerValidation)))
+  required.add(workerValidation)
   // Native diagnostics and status messages that reach the UI without a frontend literal.
   const rules = read('../src-tauri/src/process/crash.rs').split('#[cfg(test)]')[0]
   for (const [, message] of rules.matchAll(/"([A-Z][^"\n]+\.)"/g)) required.add(message)
@@ -327,7 +563,8 @@ function requiredMessages() {
     'platform/windows/checks', 'save_import']
     .map(name => read('../src-tauri/src/' + name + '.rs')).join('\n')
   for (const message of [
-    "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets).",
+    "The NVIDIA driver profile setting for shader heaps is enabled for vodka.exe.",
+    "The NVIDIA driver profile setting for shader heaps is not enabled for vodka.exe.",
     "Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.",
     "Downloading official archive",
     "Verifying archive files",
@@ -353,6 +590,27 @@ function requiredMessages() {
   const brands = /^(?:Xbox|PlayStation|DLSS|XeSS|FSR|RCAS|CAS|NVIDIA Reflex|VODKA|HDR10|Series [XS]|USB|LS\+RS|[LR][SBT]|[A-Z]|MB|GB|MiB|GiB|vodka\.exe)$/
   return [...required].filter(key => /[a-z]/i.test(key) && !brands.test(key))
 }
+
+test('PC Setup localizes low driver cache space alongside RAM and project cache details', async () => {
+  const warning = 'Only {0} GB free on {1}, where your graphics driver may cache shaders. Keep at least 10 GB free.'
+  const project = 'Only {0} GB free on the shader cache drive: keep at least 20 GB free.'
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') assert.notEqual(t(warning), warning, code)
+    for (const location of ['C:', '%LOCALAPPDATA%\\NVIDIA\\DXCache', '%LOCALAPPDATA%\\AMD\\DxcCache', '%LOCALAPPDATA%\\D3DSCache']) {
+      const source = warning.replace('{0}', '4').replace('{1}', location)
+      const translated = t(warning, '4', location)
+      assert.equal(backendText(source), translated, code)
+      for (const suffix of [project, '{0} GB free on the shader cache drive.']) {
+        assert.equal(
+          backendText('32 GB RAM. ' + source + ' ' + suffix.replace('{0}', '15')),
+          [t('{0} GB RAM.', '32'), translated, t(suffix, '15')].join(' '),
+          code,
+        )
+      }
+    }
+  }
+})
 
 test('startup recovery renders localized notices and opens only the relevant destination', async () => {
   const names = [
@@ -540,7 +798,7 @@ test('GPU removal preserves the verified reason and reserves memory advice for V
   const details = launchFields.find(field => field.key === 'gpuCrashDiagnostics')
   for (const code of ['en', ...languages]) {
     await setLanguage(code, null)
-    for (const reason of [hung, reset]) {
+    for (const reason of [hung, reset, 'DXGI_ERROR_DRIVER_INTERNAL_ERROR (0x887A0020)']) {
       const { text, actions } = notice(prefix + reason + '.')
       assert.ok(text.includes(t('GPU failure (0x{0})', '887A0005')) && text.includes(reason), code)
       assert.ok(text.includes(t(details.label)) && text.includes(t(details.description)), code)
@@ -629,6 +887,35 @@ function keyboardFixture() {
   return state
 }
 
+test('Map / View stays rebindable and explains the camera shortcuts in every language', async () => {
+  const actions = keybindGroups.flatMap(group => group.actions)
+  const view = actions.find(action => action.key === 'View')
+  const down = actions.find(action => action.key === 'DpadDown')
+  assert.equal(view.label, 'Map / View')
+  assert.equal(view.pad, 'View')
+  assert.match(view.description, /View button.*open the map.*Quick Navigation.*D-Pad Down.*Space.*F7.*first-person/)
+  const runtime = read('../../crates/larp-hle/src/modules/gameinput/mnk.rs').replaceAll('\r\n', '\n')
+  for (const [row, binding] of [[view, 'V'], [down, 'Down']]) {
+    const meta = runtime.split('\n').find(line => line.includes('ControlMeta { key: "' + row.key + '"'))
+    assert.ok(meta.includes(row.label) && meta.includes(row.description) && meta.includes('default_text: "' + binding + '"'))
+    assert.ok(runtime.includes('\n' + row.key + ' = ' + binding + '\n'))
+  }
+  const state = keyboardFixture()
+  state.formatKeyLabel = String
+  state.bindingsState.keys = { View: ['V'] }
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    const html = state.renderKeybindsTab()
+    assert.match(html, /data-kb-capture="View"[^>]*>V<\/button>/, code)
+    for (const text of [view.label, view.description, down.description]) {
+      if (code !== 'en') assert.notEqual(t(text), text, code)
+      assert.ok(html.includes(esc(t(text))), code)
+    }
+    assert.match(t(view.description), /Space.*F7/, code)
+    assert.match(t(down.description), /Space/, code)
+  }
+})
+
 test('on-foot layout is a single localized switch reflecting the saved preference', async () => {
   const state = keyboardFixture()
   for (const code of ['en', ...languages]) {
@@ -678,6 +965,19 @@ test('aircraft bindings match F10 defaults and have translated controls', async 
       for (const text of [row.label, row.description]) {
         assert.ok(catalog[text]?.trim() && catalog[text] !== text, code + ' ' + key)
       }
+    }
+  }
+})
+
+test('the NVIDIA exception before the game breakpoint keeps both codes in every language', async () => {
+  const message = 'An access violation in the NVIDIA driver (nvwgf2umx.dll, 0xC0000005) preceded the game breakpoint (0x80000003). Include launcher.log in your report.'
+  assert.ok(read('../src-tauri/src/process/crash.rs').includes(JSON.stringify(message)))
+  for (const code of languages) {
+    await setLanguage(code, null)
+    const text = backendText(message)
+    assert.notEqual(text, message, code)
+    for (const token of ['nvwgf2umx.dll', '0xC0000005', '0x80000003', 'launcher.log']) {
+      assert.ok(text.includes(token), code + ' ' + token)
     }
   }
 })
@@ -833,4 +1133,25 @@ test('updater lines without a version are translated whole, never as a file name
     }
   }
   await setLanguage('en', null)
+})
+
+test('ultrawide preview follows the runtime title sizes', () => {
+  const settings = read('../../crates/larp-game/src/settings.rs')
+  const table = settings.match(/pub const TITLE_SIZES:[^=]+=[^[]*\[([^\]]+)\]/)?.[1]
+  assert.ok(table)
+  const sizes = [...table.matchAll(/\((\d+),\s*(\d+)\)/g)].map(([, w, h]) => w + 'x' + h)
+  const preview = read('../src/controls.ts').match(/const titleSizes = new Set\(\[([^\]]+)\]/)?.[1]
+  assert.ok(preview && sizes.length)
+  assert.deepEqual(preview.match(/\d+x\d+/g).sort(), sizes.sort())
+})
+
+test('ultrawide hides estimates only when the runtime selects the output', () => {
+  for (const profile of ['series-s', 'series-x']) {
+    for (const size of ['default', '1280x720', '1664x936', '1920x1080', '2560x1440', '3840x2160']) {
+      assert.equal(renderDimensions(profile, size, 'quality', 'dlss', true, true), '')
+      assert.ok(renderDimensions(profile, size, 'quality', 'dlss', true, false))
+    }
+    assert.equal(renderDimensions(profile, '3440x1440', 'balanced', 'dlss', true, true), '2000×832')
+    assert.equal(renderDimensions(profile, '2560x1080', 'ultra quality', 'dlss', true, true), '1968×832')
+  }
 })

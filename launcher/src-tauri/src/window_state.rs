@@ -220,6 +220,26 @@ fn webview_directory(base: &Path) -> anyhow::Result<std::path::PathBuf> {
     Ok(path)
 }
 
+// Try a separate persistent profile once. Never rename or delete the user's data.
+#[cfg(any(windows, test))]
+fn with_profile_retry<T, E: std::fmt::Display>(
+    base: &Path,
+    first: Result<T, E>,
+    can_retry: impl FnOnce() -> bool,
+    retry: impl FnOnce(std::path::PathBuf) -> Result<T, E>,
+) -> Result<T, E> {
+    match first {
+        Err(err) if err.to_string().to_ascii_lowercase().contains("failed to create webview") && can_retry() => {
+            let profile = base.join("webview-recovery");
+            if std::fs::create_dir_all(&profile).is_err() {
+                return Err(err);
+            }
+            retry(profile).map_err(|_| err)
+        }
+        result => result,
+    }
+}
+
 pub fn open(app: &AppHandle) -> anyhow::Result<()> {
     // A failed show can leave a fully initialized hidden webview. Retry it
     // without attempting to create a second window with the same label.
@@ -252,6 +272,18 @@ pub fn open(app: &AppHandle) -> anyhow::Result<()> {
         .data_directory(webview_directory(base)?)
         .visible(false)
         .build();
+    #[cfg(windows)]
+    let webview = with_profile_retry(
+        base,
+        webview,
+        || app.get_webview_window("main").is_none() && tauri::webview_version().is_ok(),
+        |profile| {
+            tauri::WebviewWindowBuilder::from_config(app, config)?
+                .data_directory(profile)
+                .visible(false)
+                .build()
+        },
+    );
     #[cfg(target_os = "linux")]
     let webview = webview.map_err(|e| anyhow::anyhow!(
         "Cannot create the launcher window. Check WebKitGTK 4.1 and your desktop session. You can also use linux/run.sh. {e}"
@@ -368,6 +400,23 @@ mod tests {
     }
 
     #[test]
+    fn profile_retry_is_limited_to_webview_creation_and_preserves_the_original_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let failed = "runtime error: Failed to create webview";
+        let recovered = with_profile_retry(root, Err(failed), || true, |path| {
+            assert_eq!(path, root.join("webview-recovery"));
+            assert!(path.is_dir());
+            Ok(1)
+        });
+        assert_eq!(recovered, Ok(1));
+        assert_eq!(with_profile_retry(root, Err(failed), || true, |_| Err::<(), _>("other")), Err(failed));
+        assert_eq!(with_profile_retry(root, Err(failed), || false, |_| panic!()), Err::<(), _>(failed));
+        assert_eq!(with_profile_retry(root, Err("other"), || panic!(), |_| panic!()), Err::<(), _>("other"));
+        assert_eq!(with_profile_retry(root, Ok::<_, &str>(1), || panic!(), |_| panic!()), Ok(1));
+    }
+
+    #[test]
     fn blocked_webview_directory_reports_the_path_and_leaves_the_file_intact() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("webview");
@@ -471,6 +520,9 @@ mod tests {
             false
         );
         assert!(!Config::load(base).unwrap().remember_window_state);
+        // Loading can migrate the core path when vodka.exe is beside the
+        // test binary. Compare only the writes made by the window cache.
+        let before_flush = fs::read(&path).unwrap();
         fs::write(base.join(FILE), "{invalid").unwrap();
         assert_eq!(read_saved(base), None);
         let mut cache = Cache {
@@ -483,7 +535,7 @@ mod tests {
         cache.enabled = true;
         cache.flush(base).unwrap();
         assert_eq!(read_saved(base), Some(NORMAL));
-        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read(&path).unwrap(), before_flush);
         // No duplicate write, even after the user deletes the sidecar.
         fs::remove_file(base.join(FILE)).unwrap();
         cache.flush(base).unwrap();

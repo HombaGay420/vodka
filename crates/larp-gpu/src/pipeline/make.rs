@@ -362,6 +362,7 @@ pub(crate) struct Pending {
     /// Startup preload tier ([`TIER_NONE`]..=[`TIER_PREDICTED`]).
     preload_tier: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
+    completion: Completion,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -416,6 +417,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             preload_tier: AtomicU8::new(tier),
+            completion: Completion::default(),
             made: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
@@ -432,13 +434,18 @@ impl Pending {
     /// (`super::quad_pipeline`): the same shaders and graphics state, and a key
     /// of its own.
     pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
+        Self::quad_with_key(base, quad_key(&base.key))
+    }
+
+    fn quad_with_key(base: &Arc<Pending>, key: String) -> Pending {
         Pending {
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             preload_tier: AtomicU8::new(TIER_NONE),
+            completion: Completion::default(),
             made: OnceLock::new(),
-            key: quad_key(&base.key),
+            key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -451,6 +458,18 @@ impl Pending {
 
     fn preload_tier(&self) -> u8 {
         self.preload_tier.load(Ordering::Relaxed)
+    }
+
+    // A target-set match can enqueue speculative variants. Only exact
+    // history warrants the drawn tier during full replay.
+    fn mark_listed_quad(&self, lazy: bool, drawn: &HashSet<String>, quads: &HashSet<String>) -> bool {
+        if lazy || drawn.contains(self.key())
+            || self.base.as_ref().is_some_and(|base| quads.contains(base.key()))
+        {
+            self.mark_preload_drawn();
+            return true;
+        }
+        false
     }
 
     fn mark_preload_drawn(&self) {
@@ -533,19 +552,19 @@ impl Pending {
             && self.release_unasked(false)
         {
             PREDICTIONS_SKIPPED.fetch_add(1, Ordering::Relaxed);
-            notify_done();
+            self.completion.notify();
             return;
         }
         let is_compute = self.computes();
         let warming = !is_compute && !keep_preload && self.asked.load(Ordering::Relaxed) == u64::MAX;
         #[cfg(feature = "diagnostics")]
         self.evidence.record_make(is_compute, keep_preload, warming, self.first_request_frame().is_some());
-        let expected = if warming { super::manifest::expected(&self.key) } else { None };
+        let expected = if warming { super::manifest::expected_blob(&self.key) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
             warming,
             expected.is_some(),
-            expected.as_deref().is_some_and(super::blobs::on_disk),
+            expected.as_ref().is_some_and(super::blobs::manifest_on_disk),
         );
         let skip = decision == super::manifest::Warm::Skip;
         let warmed = warm_or_make(
@@ -554,9 +573,9 @@ impl Pending {
                 forget_described();
                 let (made, passed) = super::blobs::unless_on_disk(warming, host);
                 let name = super::blobs::take_last_name();
-                let checked = match (decision, expected.as_deref()) {
+                let checked = match (decision, expected.as_ref()) {
                     (super::manifest::Warm::Verify, Some(expected)) => {
-                        super::manifest::verified(&self.key, expected, name.as_deref())
+                        super::manifest::verified(&self.key, &super::manifest::to_hex(expected), name.as_deref())
                     }
                     _ => true,
                 };
@@ -587,7 +606,7 @@ impl Pending {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
         let Some(mut made) = warmed else {
-            notify_done();
+            self.completion.notify();
             return;
         };
         let compute = made.is_some() && is_compute;
@@ -617,15 +636,15 @@ impl Pending {
             };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             let _ = self.made.set(made);
-            // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
-            // that increments `DONE_WAITERS` before re-checking `self.made.get()`
+            // Full fence before reading `completion.waiters` in `Completion::notify` so a waiter
+            // that increments `completion.waiters` before re-checking `self.made.get()`
             // can never miss a wakeup.
             std::sync::atomic::fence(Ordering::SeqCst);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
         }
-        notify_done();
+        self.completion.notify();
         // After release, a fresh request can already be recording drops
         // for the next make. Only publication completes those draws.
         #[cfg(feature = "diagnostics")]
@@ -669,7 +688,7 @@ impl Pending {
         if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(self))) {
             let _ = self.made.set(None);
             std::sync::atomic::fence(Ordering::SeqCst);
-            notify_done();
+            self.completion.notify();
             #[cfg(feature = "diagnostics")]
             self.report_drops();
 
@@ -895,30 +914,34 @@ static KEPT_PRELOADED: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 
-/// Signalled whenever a worker has made a pipeline.
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
-/// Active waiters sleeping on [`DONE`], updated with `SeqCst` so
-/// [`notify_done`] skips locking [`DONE`] when 0 without losing a wakeup (`#4037`).
-static DONE_WAITERS: AtomicUsize = AtomicUsize::new(0);
+/// A draw only needs to wake when its own pipeline finishes. Multiple
+/// draws can share a pending pipeline, so all of its waiters must wake.
+#[derive(Default)]
+struct Completion {
+    waiters: AtomicUsize,
+    signal: (Mutex<()>, Condvar),
+}
 
-struct DoneWaiter;
-impl DoneWaiter {
-    fn enter() -> Self {
-        DONE_WAITERS.fetch_add(1, Ordering::SeqCst);
-        Self
+struct DoneWaiter<'a>(&'a AtomicUsize);
+
+impl Completion {
+    fn enter(&self) -> DoneWaiter<'_> {
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        DoneWaiter(&self.waiters)
+    }
+
+    fn notify(&self) {
+        if self.waiters.load(Ordering::SeqCst) != 0 {
+            let (lock, done) = &self.signal;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+        }
     }
 }
-impl Drop for DoneWaiter {
+
+impl Drop for DoneWaiter<'_> {
     fn drop(&mut self) {
-        DONE_WAITERS.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-fn notify_done() {
-    if DONE_WAITERS.load(Ordering::SeqCst) != 0 {
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -939,6 +962,26 @@ pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get().and_then(Option::as_ref)
 }
 
+// A title graphics pipeline has already consulted prior_draws on
+// creation. Known keys would only be filtered out at save time after
+// acquiring the writer lock and allocating two owned strings.
+fn note_first_draw(p: &Pending) {
+    if !p.computes() {
+        note_new_draw(prior_draws(), p.key(), super::created::note_drawn);
+    }
+    // This is a separate file. An existing draw key does not imply
+    // that the base of its quad variant was saved successfully.
+    if let Some(base) = &p.base {
+        super::created::note_quad(&base.key);
+    }
+}
+
+fn note_new_draw(history: &HashSet<String>, key: &str, note: impl FnOnce(&str)) {
+    if !history.contains(key) {
+        note(key);
+    }
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -946,13 +989,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if p.asked.load(Ordering::Relaxed) == u64::MAX {
             let frame = crate::frame::current();
             if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-                if !p.computes() {
-                    super::created::note_drawn(&p.key);
-                }
-                if let Some(base) = &p.base {
-                    // The next start makes the variant with its pipeline ([`listed`]).
-                    super::created::note_quad(&base.key);
-                }
+                note_first_draw(p);
             }
         }
         return made.as_ref();
@@ -963,15 +1000,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     {
         #[cfg(feature = "diagnostics")]
         let _ = p.evidence.requested_at.set(Instant::now());
-        if !p.computes() {
-            super::created::note_drawn(&p.key);
-        }
-        if let Some(base) = &p.base {
-            // The next start makes the variant with its pipeline ([`listed`]).
-            super::created::note_quad(&base.key);
-        }
+        note_first_draw(p);
     }
     start(p, REQUESTED);
+    // A worker (or the no-worker fallback) may have finished while we
+    // requested the pipeline. A published failure is final too.
+    if let Some(made) = p.made.get() {
+        return made.as_ref();
+    }
     if p.shaders.iter().any(|shader| shader.cull) {
         wait_for(p, frame);
     } else if waits_for_all() {
@@ -1154,8 +1190,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else if p.made.get().is_none() {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
-        let _waiter = DoneWaiter::enter();
-        let (lock, done) = &DONE;
+        let _waiter = p.completion.enter();
+        let (lock, done) = &p.completion.signal;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
         while p.made.get().is_none() {
@@ -1198,7 +1234,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             being_made = waiting(),
             shaders = ?p.shaders,
             key = %p.key(),
-            prior_draw = prior_draws().contains(p.key()),
+            prior_draw = logged_prior_draw(&PRIOR_DRAWN, p.key()),
+            quad_variant = p.base.is_some(),
             tier = p.preload_tier(),
             warmed = p.warmed.load(Ordering::Relaxed),
             "pipeline: stall on draw/dispatch"
@@ -1351,10 +1388,12 @@ const LASTING_BANK: Duration = Duration::from_secs(8);
 
 /// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
 fn bump(p: &Arc<Pending>) {
+    if p.queue_state.load(Ordering::Relaxed) != REQUESTED {
+        return;
+    }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
-        // The entry further back is passed over once a worker has taken it.
-        queue.requested.push_front(p.clone());
+        queue.promote_request(p);
     }
 }
 
@@ -1378,12 +1417,21 @@ fn bump(p: &Arc<Pending>) {
 /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
 /// it did.
 fn claim(p: &Pending) -> bool {
+    // All callers already requested this PSO. A worker that owns it
+    // cannot release an unasked preload after that synchronized request.
+    if p.queue_state.load(Ordering::Relaxed) == MAKING {
+        return false;
+    }
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
     if state != QUEUED && state != REQUESTED {
         return false;
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
+    // A synchronous draw often takes the request it just appended.
+    // Avoid leaving a stale Arc for a worker to drain under the lock.
+    let mut queue = _queue;
+    queue.discard_claimed_tail(p);
     true
 }
 
@@ -1460,7 +1508,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else {
         bump(p);
-        until_made(p, left);
+        until_made(p, remaining_wait(left, started.elapsed()));
     }
     let waited = started.elapsed().min(left);
     {
@@ -1493,14 +1541,20 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
 static KEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
+// Claiming or promoting a job can block on the shared queue. Charge
+// that time to the same allowance before entering the condition wait.
+fn remaining_wait(allowance: Duration, elapsed: Duration) -> Duration {
+    allowance.saturating_sub(elapsed)
+}
+
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
-    if p.made.get().is_some() {
+    if left.is_zero() || p.made.get().is_some() {
         return;
     }
     let started = Instant::now();
-    let _waiter = DoneWaiter::enter();
-    let (lock, done) = &DONE;
+    let _waiter = p.completion.enter();
+    let (lock, done) = &p.completion.signal;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
         let rest = left.saturating_sub(started.elapsed());
@@ -1520,6 +1574,18 @@ fn quad_key(key: &str) -> String {
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
 static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+
+/// A first masked draw often finds its variant already queued by replay.
+/// Look up the key before copying any stage references or building a Pending.
+pub(crate) fn shared_quad(base: &Arc<Pending>) -> Arc<Pending> {
+    let key = quad_key(base.key());
+    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    quad_entry(shared.get_or_insert_with(HashMap::new), key, base)
+}
+
+fn quad_entry(shared: &mut HashMap<String, Arc<Pending>>, key: String, base: &Arc<Pending>) -> Arc<Pending> {
+    shared.entry(key).or_insert_with_key(|k| Arc::new(Pending::quad_with_key(base, k.clone()))).clone()
+}
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
@@ -1549,17 +1615,55 @@ fn lazy_pipelines() -> bool {
     })
 }
 
+static PRIOR_DRAWN: OnceLock<HashSet<String>> = OnceLock::new();
+
+// A stall can precede lazy preload. Omit the field until the snapshot
+// exists rather than starting a history read or waiting for the reader.
+fn logged_prior_draw(history: &OnceLock<HashSet<String>>, key: &str) -> Option<bool> {
+    history.get().map(|keys| keys.contains(key))
+}
+
 /// Share one snapshot with the list reader. A title creation can win the
 /// race with listed() and put a pipeline on the workers' queue first.
 /// Mark it *before* either path can warm and discard a previously used PSO.
 fn prior_draws() -> &'static HashSet<String> {
-    static DRAWN: OnceLock<HashSet<String>> = OnceLock::new();
-    DRAWN.get_or_init(super::created::drawn)
+    PRIOR_DRAWN.get_or_init(super::created::drawn)
 }
 
 fn prior_quads() -> &'static HashSet<String> {
     static QUADS: OnceLock<HashSet<String>> = OnceLock::new();
     QUADS.get_or_init(super::created::quads)
+}
+
+// Extend the opt-in cut predictor. Listed and newly created pipelines
+// share the same admission limits and memory checks.
+fn mesh_pair_hash(s: &str) -> Option<u64> {
+    (s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| u64::from_str_radix(s, 16).ok())?
+}
+
+fn mesh_pairs(raw: &str) -> HashSet<(u64, u64)> {
+    raw.split(',')
+        .filter_map(|pair| {
+            let (mesh, pixel) = pair.trim().split_once(':')?;
+            Some((mesh_pair_hash(mesh)?, mesh_pair_hash(pixel)?))
+        })
+        .collect()
+}
+
+fn extra_mesh_pair(pairs: &HashSet<(u64, u64)>, first: (&str, &str), pixel: &str) -> bool {
+    if pairs.is_empty() || first.0 != "mesh" {
+        return false;
+    }
+    let (Some(mesh), Some(ps)) = (mesh_pair_hash(first.1), mesh_pair_hash(pixel)) else {
+        return false;
+    };
+    pairs.contains(&(mesh, ps))
+}
+
+fn requested_mesh_pairs() -> &'static HashSet<(u64, u64)> {
+    static PAIRS: OnceLock<HashSet<(u64, u64)>> = OnceLock::new();
+    PAIRS.get_or_init(|| mesh_pairs(&std::env::var("LARP_PRELOAD_MESH_PAIRS").unwrap_or_default()))
 }
 
 // Whiskey v0.1.1 (@frizzynero) identified these exact stage pairs and
@@ -1592,7 +1696,7 @@ fn cut_pair(a: (&str, &str), b: (&str, &str)) -> bool {
         (("vertex", "6afab03d484fdba3"), "397891dd39597b0b") |
         (("mesh", "51143b3b48a006c2"), "5a85914b4dbf77fa") |
         (("vertex", "f9d0d11bffca1372"), "84115dd138edbac6")
-    )
+    ) || extra_mesh_pair(requested_mesh_pairs(), first, pixel)
 }
 
 /// Leave room for the observed mesh even when many material states are
@@ -1678,6 +1782,13 @@ fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {
     !lazy || compute || matches!(tier, TIER_DRAWN | TIER_PREDICTED)
 }
 
+// A listed job can finish before the observer gets its first timeslice.
+fn start_batch(finished: &AtomicU64, start: impl FnOnce()) -> u64 {
+    let baseline = finished.load(Ordering::Relaxed);
+    start();
+    baseline
+}
+
 /// Compute dispatches are synchronous. Deferring them to their first
 /// dispatch can cost seconds of the opening sequence while its clock runs.
 /// In lazy mode use the title's own two creation batches, with the usual
@@ -1687,18 +1798,20 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     let lazy = lazy_pipelines();
     let plan = predictions();
     START.call_once(|| {
-        let replay_drawn = lazy
-            && std::env::var_os("LARP_LAZY_DRAWN_REPLAY").is_some_and(|v| v == "1")
-            && preload_floor_for(preload_no_depth_mode(), TIER_DRAWN).is_some()
-            && (!prior_draws().is_empty() || !prior_quads().is_empty());
-        let predict_list = plan.cuts || (plan.siblings && !prior_draws().is_empty());
-        if lazy && !replay_drawn && !predict_list {
-            set_worker_phase(&HOLD, true);
-            tracing::info!(drawn = prior_draws().len(), "pipelines: selective startup for lazy compilation");
-            progress();
-        } else {
-            listed(lazy, replay_drawn, plan);
-        }
+        let batch_from = start_batch(&FINISHED, || {
+            let replay_drawn = lazy
+                && std::env::var_os("LARP_LAZY_DRAWN_REPLAY").is_some_and(|v| v == "1")
+                && preload_floor_for(preload_no_depth_mode(), TIER_DRAWN).is_some()
+                && (!prior_draws().is_empty() || !prior_quads().is_empty());
+            let predict_list = plan.cuts || (plan.siblings && !prior_draws().is_empty());
+            if lazy && !replay_drawn && !predict_list {
+                set_worker_phase(&HOLD, true);
+                tracing::info!(drawn = prior_draws().len(), "pipelines: selective startup for lazy compilation");
+            } else {
+                listed(lazy, replay_drawn, plan);
+            }
+        });
+        progress(batch_from);
     });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
@@ -1877,8 +1990,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             queued += 1;
             if variant {
                 let q = shared(Pending::quad_of(&p));
-                if lazy || drawn_keys.contains(q.key()) {
-                    q.mark_preload_drawn();
+                if q.mark_listed_quad(lazy, drawn_keys, with_variant) {
                     drawn_marked += 1;
                 }
                 queue(&q);
@@ -1921,7 +2033,6 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
     }
-    progress();
 }
 
 /// The once-only reader can still be resolving its first job when the
@@ -2179,15 +2290,23 @@ fn pipeline_banner_visible(
     hold || (waiting != 0 && eligible)
 }
 
+// A busy worker must not block the progress thread's next stall or hold
+// check. Keep the last reading until the next poll can refresh it.
+fn progress_pressure(queue: &Mutex<Queue>, workers: usize, previous: Option<Pressure>) -> Option<Pressure> {
+    match queue.try_lock() {
+        Ok(q) => q.pressure(workers),
+        Err(std::sync::TryLockError::WouldBlock) => previous,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().pressure(workers),
+    }
+}
+
 /// Starts the thread that shows the queue's progress across the top of
 /// the picture while pipelines are being made, a bar and "made / of" for
 /// the batch since the queue was last empty, and that ends the hold.
-fn progress() {
+fn progress(mut batch_from: u64) {
     let banner = std::env::var("LARP_PIPELINE_BANNER").unwrap_or_default().trim().to_ascii_lowercase();
     let hide_banner = hide_pipeline_banner();
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(move || {
-        // What was finished when the batch began, and since when the queue is empty.
-        let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown = None;
         let mut stall = StallWatch::default();
@@ -2232,8 +2351,7 @@ fn progress() {
             // Read the actual admission decision, including its recovery
             // thresholds. Never poll Windows or hold QUEUE during rendering.
             let pressure = if visible && waiting != 0 && bulk_building() {
-                QUEUE.lock().unwrap_or_else(|e| e.into_inner())
-                    .pressure(WORKERS.load(Ordering::Relaxed) as usize)
+                progress_pressure(&QUEUE, WORKERS.load(Ordering::Relaxed) as usize, shown.and_then(|(_, _, last)| last))
             } else {
                 None
             };
@@ -2273,17 +2391,17 @@ fn progress_panel(made: u64, of: u64, pressure: Option<Pressure>) -> crate::over
             },
         ],
     };
-    if let Some(Pressure { resource, slots }) = pressure {
+    if let Some(Pressure { resource, slots, free_mib }) = pressure {
         let resource = match resource {
-            super::MemoryLimit::Commit => "Windows commit",
-            super::MemoryLimit::Ram => "available RAM",
+            super::MemoryLimit::Commit => "Commit",
+            super::MemoryLimit::Ram => "RAM",
         };
         let workers = if slots == 1 { "worker" } else { "workers" };
         panel.rows.push(Row {
             band: Band::Plain,
             spans: vec![Span {
                 column: 0,
-                text: format!("Low {resource} - up to {slots} {workers}"),
+                text: format!("{resource} free: {free_mib} MiB - up to {slots} {workers}"),
                 tone: Tone::Value,
             }],
         });
@@ -2326,7 +2444,7 @@ fn wait(p: &Pending, frame: u64) {
     if !p.computes() && claim(p) {
         make_here(p);
     } else {
-        until_made(p, left);
+        until_made(p, remaining_wait(left, started.elapsed()));
     }
     let waited = started.elapsed().min(left);
     {
@@ -2374,6 +2492,9 @@ struct Queue {
     /// Shaders whose first pipeline is still being made, and by which
     /// worker, until that worker pops again ([`Queue::done`]).
     compiling: Vec<(usize, usize)>,
+    /// One reusable slot per worker. Unlike `compiling`, this also covers
+    /// pipelines whose stages all saw earlier use.
+    active: Vec<Option<Arc<Pending>>>,
     bulk_limit: BulkLimit,
     // Only opt-in reserves can grow the fitted pool. The first phase to
     // finish closes admission permanently, even during worker creation.
@@ -2381,9 +2502,32 @@ struct Queue {
     reserves_retired: bool,
     // Tighter resource at the last worker admission check (#1195).
     tighter: super::MemoryLimit,
+    free_mib: u64,
     // One shared grace interval for previously drawn graphics. An expired
     // deadline stays expired even if more jobs or workers arrive.
     preload_deadline: Option<Instant>,
+}
+
+/// Format only at the low-memory warning (#1079). The scheduler's stage
+/// keys are process addresses; use the stable pipeline and shader hashes.
+struct ActivePipelines<'a>(&'a [Option<Arc<Pending>>]);
+
+impl std::fmt::Debug for ActivePipelines<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut pipelines = f.debug_map();
+        for (i, slot) in self.0.iter().enumerate() {
+            // A warmup can release a pipeline and another worker reclaim
+            // it before the original worker gets back to Queue::done.
+            if let Some(p) = slot
+                && p.queue_state.load(Ordering::Relaxed) == MAKING
+                && p.made.get().is_none()
+                && !self.0[..i].iter().flatten().any(|other| Arc::ptr_eq(p, other))
+            {
+                pipelines.entry(&p.key(), &p.shaders);
+            }
+        }
+        pipelines.finish()
+    }
 }
 
 impl Queue {
@@ -2396,17 +2540,28 @@ impl Queue {
             queued: VecDeque::new(),
             requested: VecDeque::new(),
             compiling: Vec::new(),
+            active: Vec::new(),
             bulk_limit: BulkLimit::Full,
             recovery: None,
             reserves_retired: false,
             tighter: super::MemoryLimit::Ram,
+            free_mib: 0,
             preload_deadline: None,
+        }
+    }
+
+    fn discard_claimed_tail(&mut self, p: &Pending) {
+        if self.requested.back().is_some_and(|last| std::ptr::eq(last.as_ref(), p)) {
+            self.requested.pop_back();
         }
     }
 
     /// Worker `worker` made what it popped last.
     fn done(&mut self, worker: usize) {
         self.compiling.retain(|&(w, _)| w != worker);
+        if let Some(slot) = self.active.get_mut(worker) {
+            *slot = None;
+        }
     }
 
     fn has_jobs(&self) -> bool {
@@ -2446,6 +2601,7 @@ impl Queue {
         let slots = self.bulk_limit.slots(workers);
         (slots < workers && self.has_jobs()).then_some(Pressure {
             resource: self.tighter,
+            free_mib: self.free_mib,
             slots,
         })
     }
@@ -2459,6 +2615,7 @@ impl Queue {
         let available = sample();
         if let Some(sample) = available {
             self.tighter = super::MemoryLimit::tighter(sample);
+            self.free_mib = sample.0.min(sample.1) >> 20;
         }
         let headroom = available.map(|(commit, phys)| commit.min(phys));
         let next = self.bulk_limit.update(headroom);
@@ -2473,6 +2630,7 @@ impl Queue {
                         avail_commit_mb = commit >> 20,
                         avail_phys_mb = phys >> 20,
                         workers = next.slots(usize::MAX),
+                        compiling = ?ActivePipelines(&self.active),
                         "host pipeline workers: low Windows memory headroom, throttling bulk compile"
                     );
                 }
@@ -2556,7 +2714,11 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn begin(&mut self, worker: usize, p: &Pending) {
+    fn begin(&mut self, worker: usize, p: &Arc<Pending>) {
+        if self.active.len() <= worker {
+            self.active.resize_with(worker + 1, || None);
+        }
+        self.active[worker] = Some(p.clone());
         for (key, started) in p.stage_keys() {
             // The queue lock serializes first use. Only a quad pixel
             // program has the low bit set in its stage key.
@@ -2568,6 +2730,20 @@ impl Queue {
             }
         }
         p.queue_state.store(MAKING, Ordering::Relaxed);
+    }
+
+    fn promote_request(&mut self, p: &Arc<Pending>) {
+        // A lasting wait may promote the same request repeatedly. Keep
+        // both ends constant time without scanning the queue under lock.
+        if self.requested.front().is_some_and(|first| Arc::ptr_eq(first, p)) {
+            return;
+        }
+        if self.requested.back().is_some_and(|last| Arc::ptr_eq(last, p)) {
+            self.requested.rotate_right(1);
+        } else {
+            // A worker skips the older entry after claiming this one.
+            self.requested.push_front(p.clone());
+        }
     }
 
     fn pop_requested(&mut self, worker: usize) -> Option<Arc<Pending>> {
@@ -2686,12 +2862,34 @@ fn claim_without_workers(p: &Pending, priority: u8) -> bool {
     true
 }
 
+// A REQUESTED entry already has a draw waiting for it and cannot
+// return to the unasked preload state. MAKING alone proves nothing:
+// a speculative preload can still be released under the queue lock.
+fn already_queued(state: u8, priority: u8) -> bool {
+    if priority == REQUESTED { state == REQUESTED } else { state >= priority }
+}
+
+#[test]
+fn repeated_draw_requests_skip_only_an_already_requested_entry() {
+    for state in [NOT_QUEUED, QUEUED, REQUESTED, MAKING] {
+        assert_eq!(already_queued(state, QUEUED), state != NOT_QUEUED);
+        assert_eq!(already_queued(state, REQUESTED), state == REQUESTED);
+    }
+    let p = Arc::new(Pending::new(Vec::new(), None));
+    let mut queue = Queue::new();
+    assert_eq!(queue.push(&p, QUEUED), Some(true));
+    p.asked.store(1, Ordering::Relaxed);
+    assert_eq!(queue.push(&p, REQUESTED), Some(false));
+    assert!(already_queued(p.queue_state.load(Ordering::Relaxed), REQUESTED));
+    assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), &p));
+    assert!(!claim(&p));
+    assert!(queue.pop(0).is_none());
+}
+
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
-    // An ask looks under the lock ([`Queue::push`]): a worker may be about
-    // to release the pipeline it is making ([`Pending::make`]).
-    if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
+    if already_queued(p.queue_state.load(Ordering::Relaxed), priority) {
         return;
     }
     if !workers() {
@@ -2711,19 +2909,23 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-/// How many pipeline workers may run concurrently during active gameplay
-/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501 — 2 on 6C/12T),
-/// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
+/// General work during gameplay. With the opt-in on confirmed single-threaded
+/// cores, allow the same concurrency as requested work already has. This
+/// never changes the pool size chosen by worker_count or the startup burst.
+fn gameplay_cap(logical: usize, setting: Option<&str>, tune: impl FnOnce(usize) -> bool) -> usize {
+    if let Some(n) = setting.and_then(|s| s.trim().parse::<usize>().ok()) {
+        return n.max(1);
+    }
+    let divisor = if tune(logical) { 3 } else { 6 };
+    (logical / divisor).clamp(1, 3)
+}
+
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default = (logical / 6).clamp(1, 3);
-        let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.max(1))
-            .unwrap_or(default);
+        let setting = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS").ok();
+        let cap = gameplay_cap(logical, setting.as_deref(), crate::cpucores::tune);
         tracing::info!(in_world_cap = cap, logical, "host pipeline workers: in-world concurrency cap");
         cap
     })
@@ -2745,9 +2947,9 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
 
 fn next(worker: usize, plan: &WorkerPlan) -> Option<Arc<Pending>> {
     let drawn_floor = drawn_preload_floor();
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let cap = in_world_worker_cap();
     let req_cap = in_world_requested_cap();
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if queue.retire_worker(worker, plan, startup_active()) {
             return None;
@@ -2845,7 +3047,7 @@ pub(crate) fn set_glass_safe_device(device: u32) {
     GLASS.device.store(device, Ordering::Relaxed);
 }
 
-fn glass_safe_device(device: u32) -> bool {
+fn is_rdna3_device(device: u32) -> bool {
     // Radeon RX display IDs from pciutils/pciids (vendor 1002). Use explicit
     // IDs because the RX 7600M XT (0x73F0) falls among the older Navi IDs.
     matches!(
@@ -2876,7 +3078,7 @@ impl GlassPolicy {
             return false;
         }
         let device = self.device.load(Ordering::Relaxed);
-        let safe = glass_safe_device(device);
+        let safe = is_rdna3_device(device);
         // Report what this process actually received on the first glass decision (#1142).
         let asked = self.asked.get_or_init(|| {
             let (asked, setting) = glass_override(read());
@@ -2924,13 +3126,65 @@ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
-// AMD's driver compiler can crash with more than eight jobs in flight
-// (larp #208). Keep explicit overrides and the lower memory caps.
-fn worker_limits(logical: usize, ram_gib: Option<u64>, asked: Option<usize>, amd: bool) -> (usize, usize) {
+// A single Windows processor group has at most 64 logical processors.
+// Reject incomplete topology (including restricted parallelism).
+#[cfg(all(windows, target_pointer_width = "64"))]
+fn physical_cores(logical: usize) -> Option<usize> {
+    use windows_sys::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, RelationProcessorCore};
+
+    let mut records = [[0u64; 6]; 64];
+    let mut bytes = std::mem::size_of_val(&records) as u32;
+    // SAFETY: the aligned output buffer covers the supplied byte count.
+    let ok = unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, records.as_mut_ptr().cast(), &mut bytes) };
+    if ok == 0 || bytes == 0 || bytes % 48 != 0 {
+        return None;
+    }
+    let count = bytes as usize / 48;
+    let mut seen = 0u64;
+    for row in records.get(..count)? {
+        // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX with one GROUP_AFFINITY.
+        let mask = row[4];
+        if row[0] != 48u64 << 32 || row[3] >> 48 != 1 || row[5] as u16 != 0 || mask == 0 || seen & mask != 0 {
+            return None;
+        }
+        seen |= mask;
+    }
+    (seen.count_ones() as usize == logical).then_some(count)
+}
+
+#[cfg(not(all(windows, target_pointer_width = "64")))]
+fn physical_cores(_: usize) -> Option<usize> {
+    None
+}
+
+#[derive(Clone, Copy)]
+enum WorkerPolicy {
+    Default,
+    // More than eight concurrent jobs can crash the AMD compiler (larp #208).
+    Amd,
+    Balanced(usize),
+}
+
+fn worker_limits(logical: usize, ram_gib: Option<u64>, asked: Option<usize>, policy: WorkerPolicy) -> (usize, usize) {
     if let Some(n) = asked {
         return (n, n);
     }
-    let cap = if amd { 8 } else { usize::MAX };
+    let cap = match policy {
+        WorkerPolicy::Default => usize::MAX,
+        WorkerPolicy::Amd => 8,
+        WorkerPolicy::Balanced(cores) => {
+            // One worker per core plus half the extra SMT contexts.
+            let cpu = cores + logical.saturating_sub(cores) / 2;
+            // Keep the small-memory tiers. Budget 3 GiB installed per
+            // worker above 32 GiB, then fit to actual free RAM as usual.
+            let memory = match ram_gib {
+                Some(gib) if gib > 32 => (gib / 3).min(24) as usize,
+                _ => memory_cap(ram_gib),
+            };
+            let n = cpu.min(logical).min(memory).max(1);
+            return (n, n);
+        }
+    };
     (default_workers_for(logical, ram_gib).min(cap), hold_workers_for(logical, ram_gib).min(cap))
 }
 
@@ -2964,12 +3218,12 @@ fn worker_plan(
     logical: usize,
     ram_gib: Option<u64>,
     asked: Option<usize>,
-    amd: bool,
+    policy: WorkerPolicy,
     avail_phys: Option<u64>,
     in_world: Option<usize>,
     recover: bool,
 ) -> WorkerPlan {
-    let limits = worker_limits(logical, ram_gib, asked, amd);
+    let limits = worker_limits(logical, ram_gib, asked, policy);
     let (steady, initial) = if asked.is_some() { limits } else { fit_to_free_ram(limits, avail_phys) };
     WorkerPlan {
         // Never let reserve threads raise the retirement threshold.
@@ -2979,16 +3233,20 @@ fn worker_plan(
     }
 }
 
-/// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
-/// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
-fn worker_count() -> WorkerPlan {
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let ram_gib = total_ram_gib();
-    let env_val = std::env::var("LARP_PIPELINE_WORKERS")
-        .or_else(|_| std::env::var("LARP_PRELOAD_THREADS"))
-        .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
-        .ok();
-    let asked = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+/// A launcher ceiling can only lower the automatically fitted plan.
+/// Keep the cap on recovery threads too, even with an explicit in-world override.
+/// `automatic` is the policy used when no explicit worker count is asked for.
+fn configured_workers(
+    setting: Option<&str>,
+    logical: usize,
+    ram_gib: Option<u64>,
+    automatic: WorkerPolicy,
+    avail_phys: Option<u64>,
+    in_world: Option<usize>,
+    recover: bool,
+) -> WorkerPlan {
+    let value = setting.map(|s| s.trim().to_ascii_lowercase());
+    let asked = match value.as_deref() {
         Some("low") => Some((logical / 4).max(1)),
         Some("medium" | "med") => Some((logical / 2).max(2)),
         Some("high") => Some((logical * 3 / 4).clamp(2, 24)),
@@ -2996,13 +3254,48 @@ fn worker_count() -> WorkerPlan {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
+    let policy = if asked.is_some() { WorkerPolicy::Default } else { automatic };
+    let mut plan = worker_plan(logical, ram_gib, asked, policy, avail_phys, in_world, recover);
+    if let Some(limit) = value.as_deref().and_then(|v| v.strip_prefix("limit:"))
+        .and_then(|n| n.trim().parse::<usize>().ok()).filter(|&n| n > 0)
+    {
+        plan.steady = plan.steady.min(limit);
+        plan.initial = plan.initial.min(limit);
+        plan.spawn = plan.spawn.min(limit);
+    }
+    plan
+}
+
+fn automatic_workers(amd: bool, device: u32, cores: Option<usize>) -> WorkerPolicy {
+    // Keep the conservative compiler limit on unknown and older AMD GPUs.
+    if amd && !is_rdna3_device(device) {
+        return WorkerPolicy::Amd;
+    }
+    cores.map_or(if amd { WorkerPolicy::Amd } else { WorkerPolicy::Default }, WorkerPolicy::Balanced)
+}
+
+/// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
+/// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
+/// Without an override, use core + half-SMT sizing where topology is known.
+fn worker_count() -> WorkerPlan {
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let ram_gib = total_ram_gib();
+    let env_val = std::env::var("LARP_PIPELINE_WORKERS")
+        .or_else(|_| std::env::var("LARP_PRELOAD_THREADS"))
+        .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
+        .ok();
     let avail_phys = memory_status().map(|m| m.ull_avail_phys);
     let in_world = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
         .ok().and_then(|n| n.trim().parse::<usize>().ok());
     let recover = startup_active()
         && std::env::var_os("LARP_PIPELINE_RECOVERY").is_some_and(|v| v == "1")
         && !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).reserves_retired;
-    let plan = worker_plan(logical, ram_gib, asked, larp_shader::emit::host_is_amd(), avail_phys, in_world, recover);
+    let automatic = automatic_workers(
+        larp_shader::emit::host_is_amd(),
+        GLASS.device.load(Ordering::Relaxed),
+        physical_cores(logical),
+    );
+    let plan = configured_workers(env_val.as_deref(), logical, ram_gib, automatic, avail_phys, in_world, recover);
     tracing::info!(
         workers = plan.steady, while_held = plan.initial, logical,
         ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),
@@ -3076,6 +3369,7 @@ impl StartupRecovery {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Pressure {
+    free_mib: u64,
     resource: super::MemoryLimit,
     slots: usize,
 }
@@ -3481,6 +3775,21 @@ fn say_drained() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn full_replay_promotes_only_exact_quad_history_after_an_interrupted_flush() {
+        let base = Arc::new(Pending::new(Vec::new(), None));
+        let quad = Pending::quad_of(&base);
+        let empty = HashSet::new();
+        let quads = HashSet::from([base.key().to_owned()]);
+        assert!(!quad.mark_listed_quad(false, &quads, &empty));
+        assert_eq!(quad.preload_tier(), TIER_NONE);
+        assert!(quad.mark_listed_quad(false, &empty, &quads));
+        assert_eq!(quad.preload_tier(), TIER_DRAWN);
+        let legacy = Pending::quad_of(&base);
+        assert!(legacy.mark_listed_quad(false, &HashSet::from([quad.key().to_owned()]), &empty));
+        assert_eq!(legacy.preload_tier(), TIER_DRAWN);
+    }
+
     #[cfg(feature = "diagnostics")]
     #[test]
     fn drop_evidence_distinguishes_preload_admission_from_tier_and_prior_warming() {
@@ -3519,17 +3828,61 @@ mod tests {
     }
 
     #[test]
+    fn launcher_worker_limit_only_reduces_the_fitted_counts() {
+        const GIB: u64 = 1 << 30;
+        let policy = |amd| if amd { WorkerPolicy::Amd } else { WorkerPolicy::Default };
+        for logical in [1, 4, 8, 16, 32, 64] {
+            for ram in [None, Some(16), Some(32), Some(128)] {
+                for amd in [false, true] {
+                    for free in [None, Some(GIB), Some(6 * GIB), Some(64 * GIB)] {
+                        let counts = |s: Option<&str>| {
+                            let plan = configured_workers(s, logical, ram, policy(amd), free, None, false);
+                            (plan.steady, plan.initial)
+                        };
+                        let (steady, held) = fit_to_free_ram(worker_limits(logical, ram, None, policy(amd)), free);
+                        assert_eq!(counts(None), (steady, held));
+                        for n in 1..=8 {
+                            let setting = format!("limit:{n}");
+                            assert_eq!(counts(Some(&setting)), (steady.min(n), held.min(n)));
+                        }
+                        for invalid in ["limit:", "limit:-1", "limit:0", "limit:max"] {
+                            assert_eq!(counts(Some(invalid)), (steady, held));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn launcher_ceiling_is_distinct_from_legacy_worker_overrides() {
+        let plan = configured_workers(Some("limit:1"), 32, Some(64), WorkerPolicy::Default, Some(PHYS_PER_WORKER), Some(8), true);
+        assert_eq!(plan, WorkerPlan { steady: 1, initial: 1, spawn: 1 });
+        let counts = |s| {
+            let plan = configured_workers(Some(s), 32, Some(16), WorkerPolicy::Amd, Some(PHYS_PER_WORKER), None, false);
+            (plan.steady, plan.initial)
+        };
+        assert_eq!(counts(" LIMIT:8 "), (2, 2));
+        assert_eq!(counts("limit:1"), (1, 1));
+        assert_eq!(counts("12"), (12, 12));
+        assert_eq!(counts("medium"), (16, 16));
+        assert_eq!(counts("MAX"), (32, 32));
+        assert_eq!(counts("0"), (1, 1));
+    }
+
+    #[test]
     fn amd_pipeline_exceptions_are_narrow_and_overridable() {
-        assert_eq!(worker_limits(32, Some(128), None, true), (8, 8));
-        assert_eq!(worker_limits(32, Some(128), None, false), (24, 24));
-        assert_eq!(worker_limits(32, Some(16), None, true), (4, 4));
-        assert_eq!(worker_limits(32, Some(128), Some(12), true), (12, 12));
+        assert_eq!(worker_limits(32, Some(128), None, WorkerPolicy::Amd), (8, 8));
+        assert_eq!(worker_limits(32, Some(128), None, WorkerPolicy::Default), (24, 24));
+        assert_eq!(worker_limits(32, Some(16), None, WorkerPolicy::Amd), (4, 4));
+        assert_eq!(worker_limits(32, Some(128), Some(12), WorkerPolicy::Amd), (12, 12));
     }
 
     #[test]
     fn glass_prepass_defaults_to_known_rdna3_devices() {
         for id in [0x744C, 0x747E, 0x73F0, 0x7480, 0x7483, 0x7499, 0x749F] {
-            assert!(glass_safe_device(id), "{id:#06x}");
+            assert!(is_rdna3_device(id), "{id:#06x}");
+            assert!(!larp_shader::emit::rdna2_device(id), "{id:#06x}");
         }
         // Navi 21–24 were previously enabled. The compiler can hang during preparation.
         for id in [0x73A5, 0x73AF, 0x73BF, 0x73DF, 0x73EF, 0x73FF, 0x7424, 0x743F] {
@@ -3542,7 +3895,7 @@ mod tests {
         }
         // Unset, APU, RDNA 1, USB, Instinct, unknown, RX 9070 and RX 9060.
         for id in [0, 0x164E, 0x731F, 0x73A4, 0x7408, 0x74A1, 0x74FF, 0x7550, 0x7590] {
-            assert!(!glass_safe_device(id), "{id:#06x}");
+            assert!(!is_rdna3_device(id), "{id:#06x}");
         }
     }
 
@@ -3569,7 +3922,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn claiming_the_requested_tail_preserves_other_workers_jobs() {
+        let mut queue = Queue::new();
+        let first = Arc::new(Pending::new(Vec::new(), None));
+        let next = Arc::new(Pending::new(Vec::new(), None));
+        queue.push(&first, REQUESTED);
+        queue.push(&next, REQUESTED);
+        queue.discard_claimed_tail(&first);
+        assert_eq!(queue.requested.len(), 2);
+        next.queue_state.store(MAKING, Ordering::Relaxed);
+        queue.discard_claimed_tail(&next);
+        assert_eq!(queue.requested.len(), 1);
+        assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), &first));
+        assert!(queue.pop_requested(0).is_none());
+    }
+
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn completing_another_pipeline_does_not_take_a_waiters_lock() {
+        let a = Pending::new(Vec::new(), None);
+        let b = Pending::new(Vec::new(), None);
+        let _first = a.completion.enter();
+        let _second = b.completion.enter();
+        let held = a.completion.signal.0.lock().unwrap();
+        // Keep A between registration and sleep. A shared completion lock
+        // would block B's notifier until A released it.
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                b.completion.notify();
+                done.send(()).unwrap();
+            });
+            let result = finished.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            result.expect("B waited for A's completion lock");
+        });
+    }
+
+    #[test]
+    fn completion_tracks_only_waiters_for_the_same_pipeline() {
+        let a = Pending::new(Vec::new(), None);
+        let b = Pending::new(Vec::new(), None);
+        let first = a.completion.enter();
+        let second = a.completion.enter();
+        assert_eq!(a.completion.waiters.load(Ordering::SeqCst), 2);
+        assert_eq!(b.completion.waiters.load(Ordering::SeqCst), 0);
+        drop(first);
+        assert_eq!(a.completion.waiters.load(Ordering::SeqCst), 1);
+        drop(second);
+        assert_eq!(a.completion.waiters.load(Ordering::SeqCst), 0);
+    }
 
     #[cfg(panic = "unwind")]
     #[test]
@@ -3583,13 +3987,13 @@ mod tests {
         let waiting = first.clone();
         let (ready, registered) = std::sync::mpsc::sync_channel(0);
         let waiter = std::thread::spawn(move || {
-            let _waiter = DoneWaiter::enter();
-            let mut guard = DONE.0.lock().unwrap_or_else(|e| e.into_inner());
+            let _waiter = waiting.completion.enter();
+            let mut guard = waiting.completion.signal.0.lock().unwrap_or_else(|e| e.into_inner());
             let deadline = Instant::now() + Duration::from_secs(5);
             ready.send(()).unwrap();
             loop {
                 let remaining = deadline.checked_duration_since(Instant::now()).expect("waiter deadline");
-                let (next, timeout) = DONE.1.wait_timeout(guard, remaining).unwrap_or_else(|e| e.into_inner());
+                let (next, timeout) = waiting.completion.signal.1.wait_timeout(guard, remaining).unwrap_or_else(|e| e.into_inner());
                 // A late predicate check alone would pass if nobody notified us.
                 assert!(!timeout.timed_out(), "pipeline completion did not wake its waiter");
                 guard = next;
@@ -3601,7 +4005,7 @@ mod tests {
         });
         registered.recv_timeout(Duration::from_secs(5)).unwrap();
         // Ensure the waiter actually released the lock to sleep.
-        drop(DONE.0.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(first.completion.signal.0.lock().unwrap_or_else(|e| e.into_inner()));
         worker_makes(&first, Instant::now(), |_| {
             super::super::blobs::unless_on_disk(true, || panic!("index out of bounds in translation"));
         });
@@ -4035,6 +4439,17 @@ mod tests {
     }
 
     #[test]
+    fn stall_logging_does_not_initialize_history_or_guess_variant_membership() {
+        let history = OnceLock::new();
+        let base = "0123456789abcdef0123456789abcdef";
+        let quad = quad_key(base);
+        assert_eq!(logged_prior_draw(&history, base), None);
+        history.set(HashSet::from([quad.clone()])).unwrap();
+        assert_eq!(logged_prior_draw(&history, base), Some(false));
+        assert_eq!(logged_prior_draw(&history, &quad), Some(true));
+    }
+
+    #[test]
     fn selective_history_replays_only_exact_prior_bases_and_masks() {
         let drawn = HashSet::from(["base".to_owned(), quad_key("masked")]);
         let quads = HashSet::from(["legacy".to_owned()]);
@@ -4084,6 +4499,12 @@ mod tests {
         queue.done(1);
         assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &shared));
         assert!(queue.compiling.is_empty());
+        // Even with no first-use stages, the warning names the pipeline
+        // by its stable key and both stage hashes, never their addresses.
+        assert_eq!(
+            format!("{:?}", ActivePipelines(&queue.active)),
+            format!("{{\"{}\": [vertex vertex, pixel pixel]}}", shared.key()),
+        );
 
         queue.push(&quad, QUEUED);
         assert!(Arc::ptr_eq(&queue.pop(1).unwrap(), &quad));
@@ -4098,6 +4519,70 @@ mod tests {
         assert!(queue.compiling.is_empty());
     }
 
+    #[test]
+    fn memory_warning_omits_waiting_released_finished_and_duplicate_jobs() {
+        let mut queue = Queue::new();
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let other = Arc::new(Pending::quad_of(&p));
+        let snapshot = |q: &Queue| format!("{:?}", ActivePipelines(&q.active));
+        let one = format!("{{\"{}\": []}}", p.key());
+        queue.push(&p, QUEUED);
+        queue.push(&other, QUEUED);
+        assert_eq!(snapshot(&queue), "{}");
+        assert!(Arc::ptr_eq(&queue.pop(2).unwrap(), &p));
+        assert_eq!(snapshot(&queue), one);
+        assert!(p.release_if_unasked());
+        assert_eq!(snapshot(&queue), "{}");
+        // Before worker 2 retires its slot, worker 0 takes the first draw.
+        queue.push(&p, REQUESTED);
+        assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), &p));
+        assert_eq!(snapshot(&queue), one);
+        queue.done(2);
+        assert_eq!(snapshot(&queue), one);
+        assert!(Arc::ptr_eq(&queue.pop(1).unwrap(), &other));
+        assert_eq!(snapshot(&queue), format!("{{\"{}\": [], \"{}\": []}}", p.key(), other.key()));
+        let _ = other.made.set(None);
+        assert_eq!(snapshot(&queue), one);
+        queue.done(0);
+        assert_eq!(snapshot(&queue), "{}");
+        assert!(queue.pop(1).is_none());
+        assert!(queue.active.iter().all(Option::is_none));
+    }
+
+
+    #[test]
+    fn pipeline_wait_charges_queue_delay_once_and_saturates() {
+        let ms = Duration::from_millis;
+        assert_eq!(remaining_wait(ms(12), Duration::ZERO), ms(12));
+        assert_eq!(remaining_wait(ms(12), ms(7)), ms(5));
+        assert_eq!(remaining_wait(ms(12), ms(12)), Duration::ZERO);
+        assert_eq!(remaining_wait(ms(12), ms(18)), Duration::ZERO);
+    }
+
+    #[test]
+    fn automatic_pipeline_workers_use_topology_without_an_override() {
+        let limits = |amd, device, cores| {
+            worker_limits(24, Some(63), None, automatic_workers(amd, device, cores))
+        };
+        assert_eq!(limits(true, 0x747E, Some(12)), (18, 18));
+        assert_eq!(limits(true, 0x747E, None), (8, 8));
+        assert_eq!(limits(true, 0, Some(12)), (8, 8));
+        assert_eq!(limits(false, 0, Some(12)), (18, 18));
+        assert_eq!(limits(false, 0, None), (16, 16));
+    }
+
+    #[test]
+    fn balanced_workers_respect_cpu_and_memory_limits() {
+        let limits = |cpu, cores, ram| worker_limits(cpu, Some(ram), None, WorkerPolicy::Balanced(cores));
+        assert_eq!(limits(1, 1, 63), (1, 1));
+        assert_eq!(limits(12, 12, 63), (12, 12));
+        assert_eq!(limits(24, 12, 63), (18, 18));
+        assert_eq!(limits(24, 16, 63), (20, 20));
+        assert_eq!(limits(24, 12, 31), (8, 8));
+        assert_eq!(limits(64, 32, 127), (24, 24));
+        let plan = worker_plan(24, Some(63), None, WorkerPolicy::Balanced(12), Some(6 * GIB), Some(3), true);
+        assert_eq!(plan, WorkerPlan { steady: 3, initial: 4, spawn: 18 });
+    }
 
     #[test]
     fn worker_counts_fit_the_free_ram_at_the_start() {
@@ -4125,7 +4610,7 @@ mod tests {
     #[test]
     fn startup_recovery_respects_overrides_and_fitted_retirement() {
         let plan = |asked, in_world, recover| {
-            worker_plan(12, Some(31), asked, false, Some(5 * GIB), in_world, recover)
+            worker_plan(12, Some(31), asked, WorkerPolicy::Default, Some(5 * GIB), in_world, recover)
         };
         assert_eq!(plan(None, None, false), WorkerPlan { steady: 3, initial: 3, spawn: 3 });
         assert_eq!(plan(None, None, true), WorkerPlan { steady: 3, initial: 3, spawn: 8 });
@@ -4138,7 +4623,7 @@ mod tests {
             assert!(!leaves(i, limited.steady, true));
             assert_eq!(leaves(i, limited.steady, false), i >= 2);
         }
-        let amd = worker_plan(32, Some(128), None, true, Some(6 * GIB), None, true);
+        let amd = worker_plan(32, Some(128), None, WorkerPolicy::Amd, Some(6 * GIB), None, true);
         assert_eq!(amd, WorkerPlan { steady: 4, initial: 4, spawn: 8 });
     }
 
@@ -4287,15 +4772,47 @@ mod tests {
     }
 
     #[test]
+    fn progress_keeps_pressure_only_while_the_queue_is_busy() {
+        let queue = Mutex::new(Queue::new());
+        let job = Arc::new(Pending::new(Vec::new(), None));
+        let mut busy = queue.lock().unwrap();
+        assert_eq!(busy.push(&job, QUEUED), Some(true));
+        assert!(busy.pause_for_memory(2, || Some((6 * GIB, GIB / 2))));
+        assert_eq!(progress_pressure(&queue, 8, None), None);
+        drop(busy);
+        let last = progress_pressure(&queue, 8, None);
+        assert_eq!(last.unwrap().slots, 1);
+        let mut busy = queue.lock().unwrap();
+        *busy = Queue::new();
+        assert_eq!(progress_pressure(&queue, 8, last), last);
+        drop(busy);
+        assert_eq!(progress_pressure(&queue, 8, last), None);
+    }
+
+    #[test]
+    fn progress_includes_completions_before_the_observer_runs() {
+        for early in [0, 1, 45_000, 90_000] {
+            let finished = AtomicU64::new(17);
+            let baseline = start_batch(&finished, || {
+                finished.fetch_add(early, Ordering::Relaxed);
+            });
+            let made = finished.load(Ordering::Relaxed).saturating_sub(baseline);
+            assert_eq!(made, early);
+            assert_eq!(made + (90_000 - early), 90_000);
+        }
+    }
+
+    #[test]
     fn progress_tracks_memory_pressure_even_when_counts_are_unchanged() {
         let mut queue = Queue::new();
         let p = Arc::new(Pending::new(Vec::new(), None));
         assert_eq!(queue.push(&p, QUEUED), Some(true));
         for (commit, phys, message) in [
-            (1917, 6527, "Low Windows commit - up to 2 workers"),
-            (6527, 1917, "Low available RAM - up to 2 workers"),
-            (6527, 900, "Low available RAM - up to 1 worker"),
-            (6527, 2500, "Low available RAM - up to 2 workers"),
+            (1917, 6527, "Commit free: 1917 MiB - up to 2 workers"),
+            (6527, 1917, "RAM free: 1917 MiB - up to 2 workers"),
+            (6527, 1800, "RAM free: 1800 MiB - up to 2 workers"),
+            (6527, 900, "RAM free: 900 MiB - up to 1 worker"),
+            (6527, 2500, "RAM free: 2500 MiB - up to 2 workers"),
         ] {
             assert!(queue.pause_for_memory(2, || Some((commit << 20, phys << 20))));
             let panel = progress_panel(17, 42, queue.pressure(8));
@@ -4327,6 +4844,28 @@ mod tests {
     }
 
     #[test]
+    fn single_threaded_cores_only_change_the_automatic_general_work_cap() {
+        let never = |_: usize| -> bool { panic!("explicit cap must skip topology detection") };
+        assert_eq!(gameplay_cap(8, Some(" 1 "), never), 1);
+        assert_eq!(gameplay_cap(8, Some("0"), never), 1);
+        assert_eq!(gameplay_cap(8, Some("5"), never), 5);
+        for (n, original, tuned) in [(6, 1, 2), (8, 1, 2), (10, 1, 3), (12, 2, 3), (32, 3, 3)] {
+            assert_eq!(gameplay_cap(n, None, |_| false), original);
+            assert_eq!(gameplay_cap(n, None, |_| true), tuned);
+            assert_eq!(tuned, (n / 3).clamp(2, 3));
+        }
+        // General work still fits the manual and free-memory pool limits.
+        let manual = worker_limits(12, Some(16), Some(1), WorkerPolicy::Amd);
+        let automatic = worker_limits(12, Some(16), None, WorkerPolicy::Amd);
+        let limited = fit_to_free_ram(automatic, Some(PHYS_PER_WORKER));
+        for ((steady, held), expected) in [(manual, 1), (limited, 2)] {
+            let cap = gameplay_cap(12, None, |_| true);
+            let active = (0..held).filter(|&i| !leaves(i, steady, false) && Work::for_worker(i, cap, 3, false) == Work::Any);
+            assert_eq!(active.count(), expected);
+        }
+    }
+
+    #[test]
     fn worker_counts_scale_with_cpu_and_ram() {
         // 16 GB PCs cap at 4 workers even on high-core CPUs.
         assert_eq!(default_workers_for(16, Some(15)), 4);
@@ -4344,6 +4883,22 @@ mod tests {
         assert!(!leaves(15, 12, true));
         assert!(leaves(15, 12, false));
         assert!(!leaves(11, 12, false));
+    }
+
+    #[test]
+    fn cut_mesh_preload_requires_an_exact_pair_in_the_right_stages() {
+        let mesh = "0123456789abcdef";
+        let pixel = "fedcba9876543210";
+        let raw = format!("{mesh}:{pixel}, {mesh}:{pixel},short:{pixel},{mesh}:000000000000000g");
+        let pairs = mesh_pairs(&raw.to_uppercase());
+        assert_eq!(pairs.len(), 1);
+        assert!(extra_mesh_pair(&pairs, ("mesh", mesh), pixel));
+        assert!(!extra_mesh_pair(&pairs, ("mesh", mesh), mesh));
+        assert!(!extra_mesh_pair(&pairs, ("mesh", pixel), mesh));
+        assert!(!extra_mesh_pair(&pairs, ("vertex", mesh), pixel));
+        assert!(!extra_mesh_pair(&mesh_pairs("0000000000000001:0000000000000002"), ("mesh", "1"), "2"));
+        assert!(mesh_pairs("").is_empty());
+        assert!(mesh_pairs("0000000000000001:2").is_empty());
     }
 
     #[test]
@@ -4418,6 +4973,18 @@ mod tests {
             Some((8 * GIB, 8 * GIB))
         }));
         assert!(!checks.allows(TIER_DRAWN, floor, || panic!("group already stopped")));
+    }
+
+    #[test]
+    fn known_draws_skip_the_writer_without_hiding_new_variants() {
+        let base = "0123456789abcdef0123456789abcdef";
+        let history = HashSet::from([base.to_owned()]);
+        note_new_draw(&history, base, |_| panic!("already on disk"));
+        let quad = quad_key(base);
+        let mut writes = Vec::new();
+        note_new_draw(&history, &quad, |key| writes.push(key.to_owned()));
+        note_new_draw(&HashSet::new(), base, |key| writes.push(key.to_owned()));
+        assert_eq!(writes, [quad, base.to_owned()]);
     }
 
     #[test]
@@ -4502,6 +5069,24 @@ mod tests {
     }
 
     #[test]
+    fn promoting_the_requested_tail_and_front_keeps_one_entry() {
+        let mut queue = Queue::new();
+        let jobs = [(); 3].map(|_| Arc::new(Pending::new(Vec::new(), None)));
+        for p in &jobs {
+            p.queue_state.store(REQUESTED, Ordering::Relaxed);
+            queue.requested.push_back(p.clone());
+        }
+        for _ in 0..64 {
+            queue.promote_request(&jobs[2]);
+        }
+        assert_eq!(queue.requested.len(), 3);
+        for i in [2, 0, 1] {
+            assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), &jobs[i]));
+        }
+        assert!(queue.requested.is_empty());
+    }
+
+    #[test]
     fn stale_priority_entries_do_not_force_a_drawn_preload_through_the_floor() {
         let mut queue = Queue::new();
         let old = Arc::new(Pending::new(Vec::new(), None));
@@ -4551,6 +5136,21 @@ mod tests {
                 Some((floor - 1, floor))
             }
         }));
+    }
+
+    #[test]
+    fn first_quad_draw_reuses_replayed_entry_or_registers_one_variant() {
+        let base = Arc::new(Pending::new(Vec::new(), None));
+        let replay = Arc::new(Pending::quad_of(&base));
+        let mut map = HashMap::from([(replay.key.clone(), replay.clone())]);
+        let lookup = |map: &mut HashMap<_, _>| quad_entry(map, quad_key(base.key()), &base);
+        assert!(Arc::ptr_eq(&lookup(&mut map), &replay));
+        map.clear();
+        let made = lookup(&mut map);
+        assert_eq!(made.key(), replay.key());
+        assert!(Arc::ptr_eq(made.base.as_ref().unwrap(), &base));
+        assert!(Arc::ptr_eq(&lookup(&mut map), &made));
+        assert_eq!(map.len(), 1);
     }
 
     #[test]

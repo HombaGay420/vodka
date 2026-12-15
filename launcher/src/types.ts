@@ -13,6 +13,7 @@ export type Language =
   | 'it'
   | 'pl'
   | 'tr'
+  | 'ja'
   | 'ko'
 export type Tab = 'Play' | 'Settings' | 'Saves' | 'Mods' | 'System' | 'Logs'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
@@ -46,10 +47,13 @@ export interface LaunchOptions {
   dlssPreset: string
   dlssInt8: string
   rt: string
+  autoMipBias: boolean
   mipBias: number | null
+  anisotropy: 'default' | '2' | '4' | '8' | '16'
   subrenderWorkers: number
   lazyPipelines: boolean
   prepareMode: 'full' | 'balanced' | 'fast'
+  shaderWorkers: number | null
   perfOverlay: boolean
   hidePipelineBanner: boolean
   autoMinimize: boolean
@@ -60,6 +64,7 @@ export interface LaunchOptions {
   vsync: boolean
   asyncCompute: boolean
   weatherFix: boolean
+  rainFix: boolean
   gpuCrashDiagnostics: boolean
   dsInput: 'auto' | 'native' | 'sdl'
   dsTriggers: boolean

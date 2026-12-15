@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn ray_tracing_override_reaches_play_and_shader_preparation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut cfg = shader_config(root);
+    for (input, mode) in [
+        (Some(" off "), Some("off")),
+        (Some("OFF"), Some("off")),
+        (Some("Hardware"), Some("hardware")),
+        (Some(""), None),
+        (Some("invalid"), None),
+        (None, None),
+    ] {
+        for (prepare, kind, default) in [
+            ("fast", Kind::Shaders, None),
+            ("full", Kind::Shaders, None),
+            ("balanced", Kind::Shaders, Some("hardware")),
+            ("balanced", Kind::Play, Some("hardware")),
+        ] {
+            cfg.launch.prepare_mode = prepare.into();
+            let child = super::environment::build(&crate::platform::LaunchContext, &cfg, root, kind, None, input, true).unwrap();
+            assert_eq!(
+                child_env(&child, "LARP_RT"),
+                mode.or(default).map(std::ffi::OsStr::new),
+                "{prepare} {input:?}",
+            );
+        }
+    }
+}
+
+#[test]
 fn truekeys_requires_both_loaders_and_the_ini() {
     let temp = tempfile::tempdir().unwrap();
     let game = temp.path();
@@ -160,6 +190,45 @@ fn child_env<'a>(child: &'a Command, name: &str) -> Option<&'a std::ffi::OsStr> 
 }
 
 #[test]
+fn shader_workers_set_offline_jobs_and_only_a_safe_limit_for_play() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut config = shader_config(root);
+    let game = config.paths.game_dir.clone();
+    let pipeline_env = |child: &Command| {
+        child
+            .get_envs()
+            .find(|(key, _)| key.eq_ignore_ascii_case("LARP_PIPELINE_WORKERS"))
+            .map(|(_, value)| value.map(|v| v.to_owned()))
+    };
+    for workers in [None, Some(1), Some(8)] {
+        config.launch.shader_workers = workers;
+        let play = prepare_command(&config, root, Kind::Play).unwrap();
+        // None means no assignment or removal, preserving inherited settings.
+        assert_eq!(pipeline_env(&play), workers.map(|n| Some(format!("limit:{n}").into())));
+        let profile = prepare_command(&config, root, Kind::Profile).unwrap();
+        assert_eq!(pipeline_env(&profile), None);
+        for mode in ["full", "balanced", "fast"] {
+            config.launch.prepare_mode = mode.into();
+            for action in ["prepare-shaders", "translate"] {
+                if mode == "balanced" && action == "translate" {
+                    continue; // Only the new subcommand supports Balanced.
+                }
+                let mut child = prepare_command(&config, root, Kind::Shaders).unwrap();
+                super::plan::append_action_args(&mut child, &config, Kind::Shaders, action == "translate");
+                assert_eq!(pipeline_env(&child), None);
+                let mut expected = vec![std::ffi::OsString::from(action), game.clone().into_os_string()];
+                expected.extend(prepare_args(mode).iter().map(std::ffi::OsString::from));
+                if let Some(n) = workers {
+                    expected.extend(["--jobs".into(), n.to_string().into()]);
+                }
+                assert!(child.get_args().eq(expected), "{action} {mode} {workers:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn shader_preparation_forwards_the_profile_without_creating_it() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -184,6 +253,26 @@ fn shader_preparation_forwards_the_profile_without_creating_it() {
     }
     assert!(!cfg.paths.data_dir.exists());
     assert!(!cfg.paths.game_dir.join("bindings.ini").exists());
+}
+
+#[test]
+fn anisotropy_matches_play_and_preparation_without_clearing_overrides() {
+    const KEY: &str = "LARP_ANISOTROPY";
+    assert!(!is_managed_larp_env(KEY));
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut config = shader_config(root);
+    for level in [DEFAULT, "2", "4", "8", "16", DEFAULT] {
+        config.launch.anisotropy = level.into();
+        for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
+            let child = prepare_command(&config, root, kind).unwrap();
+            let assignment = child.get_envs()
+                .find(|(name, _)| name.eq_ignore_ascii_case(KEY))
+                .map(|(_, value)| value);
+            let set = kind != Kind::Profile && level != DEFAULT;
+            assert_eq!(assignment, set.then_some(Some(std::ffi::OsStr::new(level))), "{kind:?}");
+        }
+    }
 }
 
 #[test]
@@ -249,6 +338,36 @@ fn balanced_matches_play_manifest_inputs_without_play_side_effects() {
         ],
     );
     assert!(root.join(MFG_UI_INI).is_file());
+}
+
+#[test]
+fn auto_soft_matches_play_and_balanced_without_overwriting_the_manual_value() {
+    const KEY: &str = "LARP_MIP_BIAS";
+    assert!(is_managed_larp_env(KEY));
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut config = shader_config(root);
+    for (manual, auto, expected) in [
+        (None, false, None),
+        (None, true, Some("auto-soft")),
+        (Some(-0.5), false, Some("-0.5")),
+        (Some(-0.5), true, Some("auto-soft")),
+        (Some(-0.5), false, Some("-0.5")),
+        (Some(0.0), false, Some("0")),
+    ] {
+        config.launch.mip_bias = manual;
+        config.launch.auto_mip_bias = auto;
+        config.launch.prepare_mode = "balanced".into();
+        for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
+            let child = prepare_command(&config, root, kind).unwrap();
+            let value = child.get_envs()
+                .find(|(name, _)| name.eq_ignore_ascii_case(KEY))
+                .and_then(|(_, value)| value);
+            let wanted = if kind == Kind::Profile { None } else { expected };
+            assert_eq!(value, wanted.map(std::ffi::OsStr::new), "{kind:?}");
+            assert_eq!(config.launch.mip_bias, manual);
+        }
+    }
 }
 
 #[test]
@@ -467,7 +586,7 @@ fn mfg_unlocker_auto_resolves_and_requires_streamline() {
 }
 
 /// These overrides pass through unless the user explicitly selects a mode.
-const OPTIONAL_OVERRIDES: &[&str] = &["LARP_D3D12_DRED", "LARP_DUALSENSE", "LARP_DS_SDL"];
+const OPTIONAL_OVERRIDES: &[&str] = &["LARP_ANISOTROPY", "LARP_D3D12_DRED", "LARP_DUALSENSE", "LARP_DS_SDL"];
 
 /// Every `"LARP_*"` key literal in `prepare_command`'s source, so a key added there later
 /// without adding it to [`MANAGED_LARP_ENV_KEYS`] fails this test.
@@ -514,7 +633,7 @@ fn every_key_prepare_command_sets_is_managed() {
         );
     }
     for key in &literals {
-        if OPTIONAL_OVERRIDES.contains(&key.as_str()) {
+        if key == "LARP_PIPELINE_WORKERS" || OPTIONAL_OVERRIDES.contains(&key.as_str()) {
             assert!(
                 !is_managed_larp_env(key),
                 "{key} must pass through by default"
@@ -554,6 +673,7 @@ fn every_key_prepare_command_sets_is_managed() {
         ..Default::default()
     };
     let launch = &mut config.launch;
+    launch.shader_workers = Some(4);
     launch.resolution = "1920x1080".into();
     launch.dlss_preset = "k".into();
     launch.dlss_int8 = "m-int8".into();
@@ -568,6 +688,7 @@ fn every_key_prepare_command_sets_is_managed() {
     launch.kept_mips_mb = Some(1024);
     launch.dstorage_cache_gb = Some(4);
     launch.gpu_crash_diagnostics = true;
+    launch.anisotropy = "8".into();
     let child = prepare_command(&config, &root, Kind::Play).unwrap();
     let set: Vec<String> = child
         .get_envs()
@@ -576,8 +697,10 @@ fn every_key_prepare_command_sets_is_managed() {
         .filter(|key| key.starts_with("LARP_"))
         .collect();
     for key in [
+        "LARP_PIPELINE_WORKERS",
         "LARP_RESOLUTION",
         "LARP_NO_TEARING",
+        "LARP_ANISOTROPY",
         "LARP_MIP_BIAS",
         "LARP_KEPT_MIPS_MB",
         "LARP_DSTORAGE_CACHE_GB",
@@ -591,7 +714,7 @@ fn every_key_prepare_command_sets_is_managed() {
         );
     }
     for key in &set {
-        if OPTIONAL_OVERRIDES.contains(&key.as_str()) {
+        if key == "LARP_PIPELINE_WORKERS" || OPTIONAL_OVERRIDES.contains(&key.as_str()) {
             continue;
         }
         assert!(

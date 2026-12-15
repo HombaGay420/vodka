@@ -60,8 +60,12 @@ use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
-/// `LARP_HEAP_DIRECT=1` (opt-in, default off): announcements written in place.
+/// `LARP_HEAP_DIRECT`: write announcements in place on supported hosts.
 mod direct;
+
+// Most announcements cover a single range. Spill only when the card's
+// own ranges split a write into more than four pieces.
+type InPlace = smallvec::SmallVec<[(usize, *mut u8, usize); 4]>;
 
 /// `LARP_HEAP_DIRECT`: whether the fed heap is asked for in card memory the
 /// CPU maps ([`direct`]).
@@ -703,6 +707,12 @@ fn pending_conflicts(
     if lo >= max_end || hi <= min_at {
         return false;
     }
+    // The exact bounds are maintained on insert and rebuilt after a
+    // partial flush. Each endpoint belongs to a nonempty pending write.
+    // Only a query strictly inside the envelope could be in a hole.
+    if lo <= min_at || hi >= max_end {
+        return !pending.is_empty();
+    }
     pending.iter().any(|w| w.at < hi && w.at + u64::from(w.len) > lo)
 }
 
@@ -764,7 +774,9 @@ struct Feed {
     follow: Follow,
 }
 
-static FEED: Mutex<Feed> = Mutex::new(Feed {
+static FEED: Mutex<Feed> = Mutex::new(EMPTY_FEED);
+
+const EMPTY_FEED: Feed = Feed {
     heap: None,
     before_fill: 0,
     direct: 0,
@@ -783,7 +795,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     model: None,
     #[cfg(feature = "diagnostics")]
     follow: Follow::new(),
-});
+};
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -853,7 +865,26 @@ static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * E
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
+#[cfg(feature = "diagnostics")]
 const HELD_US: usize = 2 * EVENTS + 5;
+
+/// Keep clock reads and the timing counter out of both hot lock paths
+/// unless diagnostics are built in.
+struct FeedTimer(#[cfg(feature = "diagnostics")] std::time::Instant);
+
+impl FeedTimer {
+    fn start() -> Self {
+        Self(
+            #[cfg(feature = "diagnostics")]
+            std::time::Instant::now(),
+        )
+    }
+
+    fn finish(self) {
+        #[cfg(feature = "diagnostics")]
+        count(HELD_US, self.0.elapsed().as_micros() as u64);
+    }
+}
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
@@ -1188,7 +1219,7 @@ impl Feed {
         from: usize,
         to: usize,
         made: &mut Option<Made>,
-        later: &mut Vec<(usize, *mut u8, usize)>,
+        later: &mut InPlace,
     ) -> Result<bool, Want> {
         if self.direct == 0 {
             return Ok(false);
@@ -2106,7 +2137,7 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
             }
             tracing::info!(
                 mapped_fill = filled,
-                "the fed graphics heap in card memory the CPU maps (LARP_HEAP_DIRECT=1)"
+                "the fed graphics heap in card memory the CPU maps (LARP_HEAP_DIRECT)"
             );
         }
         // (Before the range: a caller that finds the range finds the copy.)
@@ -2321,10 +2352,10 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     // `LARP_HEAP_DIRECT`: ranges taken for writing in place, written once the lock is let go.
-    let mut in_place: Vec<(usize, *mut u8, usize)> = Vec::new();
+    let mut in_place = InPlace::new();
     loop {
         let mut feed = feed();
-        let held = std::time::Instant::now();
+        let held = FeedTimer::start();
         let Some(heap) = &feed.heap else {
             feed.before_fill = feed.before_fill.wrapping_add(1);
             drop(feed);
@@ -2387,7 +2418,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             Some((direct::write_order(), direct::writing(in_place.len())))
         };
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        held.finish();
         // `LARP_HEAP_DIRECT`: the bytes taken in place, with no feed lock
         // held but serialized against each other in announcement order.
         if let Some((order, direct_epoch)) = direct {
@@ -3371,13 +3402,19 @@ pub(crate) fn line(frames: f64) {
         Event::Layer,
     ]
     .map(e);
+    #[cfg(feature = "diagnostics")]
+    let held = n(c[HELD_US]);
+    #[cfg(feature = "diagnostics")]
+    let timing = format_args!(" the feed's lock held by announcements {held:.0} microseconds;");
+    #[cfg(not(feature = "diagnostics"))]
+    let timing = "";
     tracing::debug!(
         "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
          memory {:.2} ({:.3} MB), dropped before \
-         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; reads of \
+         the card buffer was made {:.2} ({:.3} MB);{timing} reads of \
          title memory that faulted {:.2}",
         w.0,
         w.1,
@@ -3401,7 +3438,6 @@ pub(crate) fn line(frames: f64) {
         mb(c[REFUSED + 1]),
         n(c[DROPPED]),
         mb(c[DROPPED + 1]),
-        n(c[HELD_US]),
         n(c[FAULTED]),
     );
     lie_line(frames);
@@ -3509,12 +3545,12 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     let mut made = None;
     let (mut guard, held) = loop {
         let mut guard = feed();
-        let held = std::time::Instant::now();
+        let held = FeedTimer::start();
         let Err(want) = guard.flush_pending(&mut made) else {
             break (guard, held);
         };
         drop(guard);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        held.finish();
         drop(made.take());
         match want.make() {
             Some(upload) => made = Some(upload),
@@ -3522,7 +3558,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                 no_upload_memory();
                 // Leave the unflushed writes buffered for the next drain.
                 let guard = feed();
-                break (guard, std::time::Instant::now());
+                break (guard, FeedTimer::start());
             }
         }
     };
@@ -3537,7 +3573,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         (heap.start, heap.shadow.buffer.clone())
     });
     drop(guard);
-    count(HELD_US, held.elapsed().as_micros() as u64);
+    held.finish();
     let Some((heap_start, buffer)) = heap_info else {
         drop(sc);
         drop(made);
@@ -3979,6 +4015,51 @@ mod coalesce_tests {
     }
 
     #[test]
+    fn partial_flush_rebuilds_both_edges_before_the_next_conflict_check() {
+        let mut feed = super::EMPTY_FEED;
+        feed.pending_small.extend([
+            SmallWrite { at: 2, len: 4, scratch_off: 0 },
+            SmallWrite { at: 30, len: 4, scratch_off: 4 },
+            SmallWrite { at: 18, len: 2, scratch_off: 8 },
+            SmallWrite { at: 10, len: 3, scratch_off: 10 },
+        ]);
+        feed.recompute_pending_bounds();
+        assert_eq!((feed.pending_min_at, feed.pending_max_end), (2, 34));
+        feed.pending_small.drain(..2);
+        feed.recompute_pending_bounds();
+        let hits = |from, to| pending_conflicts(
+            &feed.pending_small, feed.pending_min_at, feed.pending_max_end, from, to, 0,
+        );
+        assert!(!hits(2, 6));
+        assert!(hits(10, 11));
+        assert!(!hits(13, 18));
+        assert!(hits(19, 20));
+        assert!(!hits(30, 34));
+        feed.pending_small.clear();
+        feed.recompute_pending_bounds();
+        assert_eq!((feed.pending_min_at, feed.pending_max_end), (u64::MAX, 0));
+    }
+
+    #[test]
+    fn pending_envelope_matches_full_scan_at_edges_and_in_holes() {
+        let writes = [
+            SmallWrite { at: 23, len: 2, scratch_off: 0 },
+            SmallWrite { at: 6, len: 3, scratch_off: 2 },
+            SmallWrite { at: 15, len: 1, scratch_off: 5 },
+        ];
+        for pad in [0u64, 1, 4, u64::MAX] {
+            for from in 0u64..30 {
+                for to in from + 1..=31 {
+                    let lo = from.saturating_sub(pad);
+                    let hi = to.saturating_add(pad);
+                    let scan = writes.iter().any(|w| w.at < hi && w.at + u64::from(w.len) > lo);
+                    assert_eq!(pending_conflicts(&writes, 6, 25, from, to, pad), scan);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pending_conflicts_skips_disjoint_large_writes_and_catches_overlap_or_gap() {
         let pending = vec![
             SmallWrite { at: 1000, scratch_off: 0, len: 64 },
@@ -3993,6 +4074,38 @@ mod coalesce_tests {
         assert!(pending_conflicts(&pending, 1000, 5032, 1500, 4000, 512));
         // Direct overlap with [5000, 5032) even with pad == 0 -> conflict
         assert!(pending_conflicts(&pending, 1000, 5032, 5016, 12_000, 0));
+    }
+
+    #[test]
+    fn queue_uses_the_configured_gap_for_an_interior_large_write() {
+        // Isolate both the global feed and the OnceLock environment settings.
+        const CHILD: &str = "LARP_TEST_QUEUE_GAP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "heapfeed::coalesce_tests::queue_uses_the_configured_gap_for_an_interior_large_write"])
+                .env(CHILD, "1")
+                .env("LARP_HEAP_GAP", "12288")
+                .env("LARP_HEAP_COALESCE", "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && log.contains("1 passed"), "{log} {}", String::from_utf8_lossy(&child.stderr));
+            return;
+        }
+
+        let bytes = vec![1u8; 12290];
+        let start = bytes.as_ptr() as usize;
+        let mut feed = FEED.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(feed.heap.is_none());
+        feed.cards_own.push((start + 20000, start + 21000));
+        assert_eq!(coalesce_gap(), 12288);
+        assert!(feed.queue(start, start, start + 1, &mut None).is_ok());
+        assert!(feed.queue(start, start + 12289, start + 12290, &mut None).is_ok());
+        assert_eq!(feed.pending_small.len(), 2);
+        // No GPU heap or staging arena in this process. A conflict drains
+        // pending_small before the large write requests its first arena.
+        assert!(feed.queue(start, start + 4096, start + 8193, &mut None).is_err());
+        assert!(feed.pending_small.is_empty(), "large write bypassed the configured bridge");
     }
 
     #[test]

@@ -76,7 +76,19 @@ fn pin(label: &str, inputs: impl IntoIterator<Item = impl AsRef<str>>, expected:
         hash.update(text.as_bytes());
     }
     let actual = hash.finalize().to_hex();
-    assert_eq!(actual.as_str(), expected, "{label} changed since v0.7.2");
+    // Report every changed pin of a test at once, then fail in check_pins().
+    if actual.as_str() != expected {
+        eprintln!("{label} changed since v0.7.2: {actual}");
+        MISMATCHES.with(|m| m.set(m.get() + 1));
+    }
+}
+
+thread_local! {
+    static MISMATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn check_pins() {
+    assert_eq!(MISMATCHES.with(|m| m.take()), 0, "pinned inputs changed since v0.7.2 (see stderr)");
 }
 
 fn files(dir: &Path) -> Vec<PathBuf> {
@@ -98,8 +110,8 @@ fn translation_inputs() {
     // build() hashes both the translator and shader_cache.rs itself.
     pin(
         "translator",
-        larp_shader::sources().iter().copied().chain([SHADER]),
-        "aba1603635fa847a1d9eab5da26648e0e869f393133aea6599a73d11b53b8bba",
+        larp_gpu::cache_inputs::sources(SHADER),
+        "1f955fac48c934ab632cba1d9068da00e1fc45b0fede98d2673137b2c39db611",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");
@@ -115,8 +127,9 @@ fn translation_inputs() {
     pin(
         "per-program rules",
         rules,
-        "898772a691410a2ce5cb5b6f1a71c9db34112bf012cab12c413baccec665b071",
+        "e2ad9f0081ab93cf489c2ed39d01d0de83060db985195f9fd1162a7e0e4c1273",
     );
+    check_pins();
 }
 
 // The private key builders have no single version number. Limit the snapshots
@@ -144,7 +157,7 @@ fn pipeline_keys() {
                 "fn folder()",
             ),
         ],
-        "094189f202fbbfdb46989bfc2d258dd5c6ed4f1ef308f6432bfe4c5120dbb3f1",
+        "9f65812b762ca5b20d0cff43961c3d08fce5cea595cc9431cd5dfec5054d8044",
     );
     pin(
         "pipeline keys",
@@ -171,14 +184,14 @@ fn pipeline_keys() {
             section(HOST, "fn build(", "let make = |desc:"),
             section(HOST, "fn code_bytes", "\n#[cfg(test)]"),
         ],
-        "2db24ab6b9c578f2bef43044a744bf9f8885f3d6af634f52947f96402f68a82c",
+        "09fc40d295122ffffbeab181172ca56b8f2e167bd82941cd889bf2c5ac93832e",
     );
     // Include the conversion both to and from sampler words, as well as
     // the ordered table and the places appended to the serialized root.
     pin(
         "static sampler encoding",
         [section(SAMPLERS, "type Words =", "\n#[cfg(test)]")],
-        "f99588b336a0e6b8f8b66db2048ef456994e962af844fb600fd60c07dd059fa1",
+        "0dba84bd2466b03f05c6f88164c65d1366a4eb59e80873f38cacd42097045d03",
     );
     // Identical keys still miss if the host bucket or payload format moves.
     pin(
@@ -191,8 +204,9 @@ fn pipeline_keys() {
             ),
             section(BLOBS, "const TAG:", "fn hex_pair("),
         ],
-        "5fd62137430a8b0d9804e5d61106493350da9db0e39b9e329d18a59fd6d8c074",
+        "0fd8c46968cd240fb4e1b29953d69121e09b5caea5d5d80151b730a7cb6250c8",
     );
+    check_pins();
 }
 
 #[test]
@@ -220,8 +234,9 @@ fn replacement_inputs() {
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "051bc2259ba6bf6cc606f3bbad8df2905b516d62534e83bbc5e7d14d047ce944",
+        "fc90ced893183207b50714edbf6514918cc0e2d2a83509dedcdf6e35e43ed4c2",
     );
+    check_pins();
 }
 
 // larp-gpu has no SHA-256 dependency. Use one batch of the platform's
@@ -235,8 +250,14 @@ fn sha256(dir: &Path, names: &[String]) -> Vec<String> {
             "-NonInteractive",
             "-Command",
             r#"$ErrorActionPreference = 'Stop'
-            foreach ($name in $env:VODKA_HASH_FILES.Split('|')) {
-                (Get-FileHash -LiteralPath $name -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try {
+                foreach ($name in $env:VODKA_HASH_FILES.Split('|')) {
+                    $bytes = [System.IO.File]::ReadAllBytes($name)
+                    [System.BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+                }
+            } finally {
+                $sha.Dispose()
             }"#,
         ])
         .env("VODKA_HASH_FILES", names.join("|"))

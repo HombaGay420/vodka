@@ -87,7 +87,10 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
@@ -294,7 +297,12 @@ fn unavailable_status(why: &str) -> String {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
-    if crate::xefg::presents() {
+    let asked = asked();
+    let xess = crate::xefg::presents();
+    if (asked != 0 || xess) && crate::dlss::using_taau() {
+        return "Frame generation is inactive with TAAU. Choose DLSS, FSR or XeSS as the upscaler.".to_owned();
+    }
+    if xess {
         let cap_note = match crate::xefg::capped() {
             Some((req, cap)) => format!(" ({req}x requested; Intel caps XeSS FG at {cap}x on non-Intel GPUs — 3x/4x require Intel Arc)"),
             None => String::new(),
@@ -306,7 +314,6 @@ pub fn status() -> String {
             None => format!("Intel XeSS frame generation is on (chosen at startup){cap_note}, waiting for the upscaler's frames; these entries count in a run without it."),
         };
     }
-    let asked = asked();
     if asked == 0 {
         return String::new();
     }
@@ -317,11 +324,6 @@ pub fn status() -> String {
         Ok(found) => found,
         Err(why) => return unavailable_status(&why),
     };
-    // The layer's upscaler, whose dispatch gives the inputs: as the title
-    // was last told, without fixing what it is told first.
-    if !crate::dlss::on() {
-        return "Needs the layer's upscaler (DLSS or FSR) on.".to_owned();
-    }
     let count = asked.min(most);
     let active = (running(), generated_each()) == (Some(generator), count);
     if generator == Generator::Dlss {
@@ -352,6 +354,11 @@ fn asked() -> u32 {
     ASKED.load(Relaxed)
 }
 
+fn ui_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_FRAME_GENERATION_UI").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// The generator asked for, and the count asked for within what it offers.
 /// For XeSS, 0 (FSR's, which turns the layer's generation off): that is
 /// Intel's swap chain (`crate::xefg`), taken at startup, and the layer's
@@ -361,8 +368,14 @@ fn wanted() -> (Generator, u32) {
         return (Generator::Fsr, 0);
     }
     let generator = chosen();
+    // Keep ASKED intact for the next upscaler switch. The existing off
+    // path at present retires any outstanding work from the previous mode.
+    let count = asked();
+    if count == 0 || crate::dlss::using_taau() {
+        return (generator, 0);
+    }
     match OFFERED[generator.index()].get() {
-        Some(Ok(most)) if can(generator) => (generator, asked().min(most_now(generator, *most))),
+        Some(Ok(most)) if can(generator) => (generator, count.min(most_now(generator, *most))),
         _ => (generator, 0),
     }
 }
@@ -1030,6 +1043,40 @@ pub(crate) struct View {
     pub(crate) aspect: f32,
 }
 
+/// Check the dispatch's projection against the validated camera. Check the
+/// raw inputs first. Min/max can hide a NaN, and the relative tolerance
+/// would accept infinity because both sides of the comparison become infinite.
+fn projection_matches(near: f64, far: f64, fov: f64, planes: [f32; 2], dispatch_fov: f32) -> bool {
+    let [a, b] = planes;
+    if !(a.is_finite() && b.is_finite() && dispatch_fov.is_finite()) {
+        return false;
+    }
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
+    close(near, f64::from(a.min(b))) && close(far, f64::from(a.max(b))) && close(fov, f64::from(dispatch_fov))
+}
+
+#[cfg(test)]
+mod projection_tests {
+    #[test]
+    fn frame_generation_checks_raw_dispatch_planes_and_fov_before_matching() {
+        use super::projection_matches;
+
+        let matches = |planes, fov| projection_matches(0.1, 1000.0, 1.0, planes, fov);
+        assert!(matches([0.1, 1000.0], 1.0));
+        assert!(matches([1000.0, 0.1], 1.0005)); // inverted depth, within tolerance
+        assert!(!matches([0.1, 1000.0], 1.01));
+        assert!(!matches([0.1, 1200.0], 1.0));
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert!(!matches([bad, 1000.0], 1.0));
+            assert!(!matches([0.1, bad], 1.0));
+            assert!(!matches([1000.0, 0.1], bad));
+        }
+        // With near and far close together, sorting first could turn
+        // one finite plane and a NaN into two apparent matches.
+        assert!(!projection_matches(1.0, 1.0005, 1.0, [1.0, f32::NAN], 1.0));
+    }
+}
+
 impl View {
     /// From the title's camera, if it is one: finite, its axes of length
     /// one and at right angles, and its projection the one the dispatch
@@ -1056,10 +1103,7 @@ impl View {
         if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
             return None;
         }
-        // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
-        let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !projection_matches(near, far, fov, inputs.planes, inputs.fov) {
             return None;
         }
         let to_world = [
@@ -1126,10 +1170,8 @@ struct OwnList {
 struct Pictures {
     kept: ID3D12Resource,
     generated: Vec<ID3D12Resource>,
-    over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
+    over: Vec<Plane<ID3D12Resource>>,
     made_for: (u32, u32, i32),
-    /// Width, height and format of each of the title's planes over it.
-    over_for: Vec<(u64, u32, i32)>,
 }
 
 /// What FSR's context is made for: one is made again when any of it
@@ -1156,6 +1198,30 @@ enum Shown {
     Kept,
 }
 
+/// Space pictures from the first Present call. Capture and generation can
+/// already have taken more than half a frame by then (#1144, #1191).
+fn schedule_remaining(
+    waiting: &mut VecDeque<(Instant, Shown)>,
+    started: Instant,
+    first_present: Option<Instant>,
+    interval: Duration,
+    each: u32,
+    dropped: &AtomicU64,
+) {
+    let Some(first) = first_present else {
+        // All generated pictures were counted before the first attempt.
+        // None were submitted or queued. The original is still due now.
+        dropped.fetch_add(u64::from(each), Relaxed);
+        waiting.push_back((started, Shown::Kept));
+        return;
+    };
+    let step = interval / (each + 1);
+    for k in 1..each {
+        waiting.push_back((first + step * k, Shown::Generated(k as usize)));
+    }
+    waiting.push_back((first + step * each, Shown::Kept));
+}
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
@@ -1167,6 +1233,10 @@ struct Presenting {
     sent: u64,
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
+    /// One output-sized opacity mask on the presentation queue. Remember
+    /// a failed allocation for this size to avoid retrying every present.
+    ui_alpha: Option<([u32; 2], Option<ID3D12Resource>)>,
+    ui_refused: bool,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
@@ -1209,6 +1279,8 @@ impl Presenting {
             sent: 0,
             lists: Vec::new(),
             pictures: None,
+            ui_alpha: None,
+            ui_refused: false,
             feature: None,
             refused: None,
             warp_field: None,
@@ -1291,10 +1363,37 @@ impl Presenting {
         self.retiring.push((self.sent, thing));
     }
 
+    fn release_ui_alpha(&mut self) {
+        if let Some((_, Some(old))) = self.ui_alpha.take() {
+            self.retire(Box::new(old));
+        }
+    }
+
+    fn refuse_ui_alpha(&mut self) {
+        self.ui_refused = true;
+        self.release_ui_alpha();
+        tracing::warn!("DLSS-G: UI opacity unavailable, continuing without recomposition");
+    }
+
+    fn ui_mask(&mut self, window: [u32; 2]) -> Option<ID3D12Resource> {
+        if self.ui_refused {
+            return None;
+        }
+        if let Some((made_for, mask)) = &self.ui_alpha
+            && *made_for == window
+        {
+            return mask.clone();
+        }
+        self.release_ui_alpha();
+        let mask = sl_target(window, DXGI_FORMAT_R8_UNORM);
+        self.ui_alpha = Some((window, mask.clone()));
+        mask
+    }
+
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
-    fn show(&mut self, host: &Host, shown: Shown) {
-        let Some(pictures) = self.pictures.clone() else { return };
+    fn show(&mut self, host: &Host, shown: Shown) -> Option<Instant> {
+        let pictures = self.pictures.clone()?;
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1304,7 +1403,7 @@ impl Presenting {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return };
+        let back = back.ok()?;
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
@@ -1332,8 +1431,8 @@ impl Presenting {
                     if !whole {
                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
                     }
-                    for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                    for plane in &pictures.over {
+                        crate::planes::record(host, list, &back, size, format, &plane.source, plane.viewed, true);
                     }
                 }
                 if crate::overlay::shown() {
@@ -1347,24 +1446,29 @@ impl Presenting {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
         }
-        if ran {
-            self.present();
-        }
+        ran.then(|| self.present()).flatten()
     }
 
-    fn present(&self) {
+    /// When the swap chain took the picture; none if Present failed.
+    fn present(&self) -> Option<Instant> {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         let (sync_interval, flags) = crate::host::present_params();
+        // A blocking Present already consumes part of the interval.
+        let at = Instant::now();
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, flags) });
+        let result = unsafe { self.swap_chain.Present(sync_interval, flags) };
+        crate::host::presented(result);
+        if result.is_err() {
+            return None;
+        }
         PRESENTED.fetch_add(1, Relaxed);
+        Some(at)
     }
 
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
-        let waiting = std::mem::take(&mut self.waiting);
-        for (_, shown) in waiting {
+        while let Some((_, shown)) = self.waiting.pop_front() {
             match shown {
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
@@ -1391,10 +1495,16 @@ impl Presenting {
     /// generated ones, and our copies for the planes `over` it.
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
-        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
-        if let Some(p) =
-            self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
-        {
+        // Keep the usual planes inline. Read each description once for
+        // both the reuse decision and any replacement copies.
+        let descriptions: smallvec::SmallVec<[_; 4]> = over.iter()
+            .map(|(plane, viewed)| Plane::new((), *viewed, describe(&plane.texture).0))
+            .collect();
+        let over = descriptions.as_slice();
+        if let Some(p) = self.pictures.as_ref().filter(|p| {
+            p.made_for == key && p.generated.len() == count && p.over.len() == over.len()
+                && p.over.iter().zip(over).all(|(copy, plane)| copy.matches(plane))
+        }) {
             return Some(p.clone());
         }
         let desc = D3D12_RESOURCE_DESC {
@@ -1410,18 +1520,13 @@ impl Presenting {
         };
         let kept = texture(&desc, PICTURE_REST)?;
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
-        // As the title's, less what only its own use needs: a copy is
-        // written by copies and read by the draw.
-        let over = over_descs
-            .into_iter()
-            .zip(over)
-            .map(|(mut desc, plane)| {
-                desc.Alignment = 0;
-                desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-                Some((texture(&desc, OVER_REST)?, plane.1))
+        let over = over.iter()
+            .map(|plane| {
+                let source = texture(&plane.desc, OVER_REST)?;
+                Some(Plane { source, desc: plane.desc, viewed: plane.viewed })
             })
             .collect::<Option<Vec<_>>>()?;
-        let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
+        let made = Arc::new(Pictures { kept, generated, over, made_for: key });
         if let Some(old) = self.pictures.replace(made.clone()) {
             self.retire(Box::new(old));
         }
@@ -1468,9 +1573,48 @@ fn make_feature(made: Made) -> Option<Feature> {
     Some(Feature { context, made_for: made })
 }
 
+/// A plane over the picture, with its copy description and draw format.
+struct Plane<T> {
+    source: T,
+    viewed: DXGI_FORMAT,
+    desc: D3D12_RESOURCE_DESC,
+}
+
+impl<T> Plane<T> {
+    fn new(source: T, viewed: DXGI_FORMAT, mut desc: D3D12_RESOURCE_DESC) -> Self {
+        // Our copy is only written by copies and read by the draw.
+        desc.Alignment = 0;
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        Self { source, viewed, desc }
+    }
+
+    fn matches<U>(&self, plane: &Plane<U>) -> bool {
+        self.viewed == plane.viewed && self.desc == plane.desc
+    }
+}
+
 /// A plane the title lays over its picture (a title texture's host copy)
 /// and the format it is read in.
 pub(crate) type Over<'a> = (&'a crate::resource::HostTexture, DXGI_FORMAT);
+
+/// The UI is sampled before the SDR-to-PQ conversion, which preserves
+/// opacity. A 10-bit *back buffer* is fine, but a 2-bit source alpha is
+/// too coarse. Streamline 2.14.16 also excludes FP16/scRGB presentation.
+fn ui_alpha_plane<T: Copy>(
+    over: &[(T, DXGI_FORMAT)],
+    back: DXGI_FORMAT,
+    panel: &mut Option<bool>,
+    panel_shown: impl FnOnce() -> bool,
+) -> Option<(T, DXGI_FORMAT)> {
+    let &[plane] = over else { return None };
+    let rgba8 = |f| matches!(f, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM);
+    if !rgba8(plane.1) || !(rgba8(back) || back == DXGI_FORMAT_R10G10B10A2_UNORM) {
+        return None;
+    }
+    let visible = panel_shown();
+    *panel = Some(visible);
+    (!visible).then_some(plane)
+}
 
 /// `generator` goes off at the title's next present ([`switch`]) and stays
 /// off: what failed would fail again.
@@ -1579,6 +1723,7 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
+    panel: &mut Option<bool>,
 ) -> bool {
     if crate::xefg::presents() {
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
@@ -1596,7 +1741,15 @@ pub(crate) fn present(
                 drop_finished(&mut presenting);
             }
         }
-        return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
+        // Only one game UI plane can be described by a single alpha draw.
+        // Our panels are copied later and would be missing from the mask.
+        // Share this decision with the final composite for this frame.
+        let ui = if target.1 != 0 && !plain && ui_enabled() {
+            ui_alpha_plane(over, format, panel, crate::overlay::shown)
+        } else {
+            None
+        };
+        return streamline_frame(host, swap_chain, shown, ui, size, window, format, plain, target.1);
     }
     // FSR, shown by the layer; Streamline's goes off first.
     if SL_EACH.load(Relaxed) != 0 {
@@ -1610,11 +1763,18 @@ pub(crate) fn present(
         return false;
     }
     let _zone = larp_tracy::zone!("frame generation: present");
+    // Sample title cadence before catch_up can block on the previous Present.
+    // The same interval feeds FSR frameTimeDelta and the pacing filter.
+    let arrived = Instant::now();
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
         return false;
     }
     let generator = target.0;
+    if crate::framewarp::active() {
+        // FSR FG takes no distortion field, and this path records no warp.
+        crate::framewarp::note(crate::framewarp::WarpState::BlockedByFg);
+    }
     let Some(p) = presenting.as_mut() else { return false };
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
@@ -1625,9 +1785,8 @@ pub(crate) fn present(
     p.reap();
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
-    let now = Instant::now();
-    if let Some(last) = p.last.replace(now) {
-        p.step = now.duration_since(last);
+    if let Some(last) = p.last.replace(arrived) {
+        p.step = arrived.duration_since(last);
         // Half the last step and half the one before: one long frame does
         // not double the next frame's steps.
         let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(100));
@@ -1715,7 +1874,8 @@ pub(crate) fn present(
             crate::barriers::record_textures(list, &read);
             list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(&pictures.kept, &shown.texture);
-            for ((ours, _), plane) in pictures.over.iter().zip(over) {
+            for (copy, plane) in pictures.over.iter().zip(over) {
+                let ours = &copy.source;
                 list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 list.CopyResource(ours, &plane.0.texture);
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
@@ -1727,7 +1887,7 @@ pub(crate) fn present(
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
             if let Some(feature) = &feature {
-                let to_write: Vec<_> = pictures
+                let to_write: smallvec::SmallVec<[_; 4]> = pictures
                     .generated
                     .iter()
                     .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
@@ -1755,7 +1915,7 @@ pub(crate) fn present(
                     forward,
                 };
                 failure = feature.context.generate(list, &frame).err();
-                let to_show: Vec<_> = pictures
+                let to_show: smallvec::SmallVec<[_; 4]> = pictures
                     .generated
                     .iter()
                     .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
@@ -1814,12 +1974,8 @@ pub(crate) fn present(
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
-    let step = p.interval / (each + 1);
-    for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
-    }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    let first = p.show(host, Shown::Generated(0));
+    schedule_remaining(&mut p.waiting, arrived, first, p.interval, each, &DROPPED);
     drop(presenting);
     WAITING.notify_one();
     true
@@ -1873,12 +2029,13 @@ fn dlss_status(asked: u32, most: u32, recent: Option<u64>) -> String {
 
 /// Streamline's frame generation off, its resources kept.
 fn streamline_off() {
-    crate::streamline::dlssg(false, 1);
+    crate::streamline::dlssg(false, 1, false);
     SL_PRESENTS.store(0, Relaxed);
     SL_EACH.store(0, Relaxed);
     GENERATED_EACH.store(0, Relaxed);
     RUNNING.store(0, Relaxed);
     if let Some(side) = held(&SL_SIDE).as_mut() {
+        side.release_ui_alpha();
         side.reap();
     }
     forget_inputs();
@@ -1898,6 +2055,15 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
     {
         return Some(t.clone());
     }
+    let t = sl_target(window, format)?;
+    // The one made before may still be read by lists in flight.
+    if let Some((old, _, _)) = made.replace((t.clone(), window, format.0)) {
+        side.retire(Box::new(old));
+    }
+    Some(t)
+}
+
+fn sl_target(window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: u64::from(window[0]),
@@ -1909,12 +2075,15 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
         Flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
         ..Default::default()
     };
-    let t = texture(&desc, PICTURE_REST)?;
-    // The one made before may still be read by lists in flight.
-    if let Some((old, _, _)) = made.replace((t.clone(), window, format.0)) {
-        side.retire(Box::new(old));
-    }
-    Some(t)
+    texture(&desc, PICTURE_REST)
+}
+
+/// A same-size target gets a copy. A stretched target can still hold the
+/// previous frame if the plane draw could not be recorded. In that case
+/// tag just depth and motion, as when no colour target was available.
+fn current_hudless<T>(target: Option<&T>, stretch: bool, record: impl FnOnce(&T) -> bool) -> Option<&T> {
+    let target = target?;
+    (!stretch || record(target)).then_some(target)
 }
 
 // A field describes this frame's warp only. An unsuccessful warp can still
@@ -1939,7 +2108,7 @@ fn streamline_frame(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
-    _over: &[Over],
+    ui_plane: Option<Over>,
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
@@ -1983,7 +2152,7 @@ fn streamline_frame(
         if SL_WAS_ON.swap(false, Relaxed) {
             tracing::info!(reason, "DLSS frame generation: paused for frame");
         }
-        crate::streamline::dlssg(false, count);
+        crate::streamline::dlssg(false, count, false);
         false
     };
     if plain {
@@ -2061,9 +2230,26 @@ fn streamline_frame(
         sl_stretched(p, window, format)
     };
     let stretch = size != window;
+    // The host normally copies the HUD-less scene 1:1, even when the UI
+    // itself needs scaling. Never derive opacity from the scene or tag an
+    // unconfirmed stretched picture.
+    let ui = ui_plane
+        .filter(|(plane, _)| !stretch && hudless.is_some() && plane.texture != shown.texture)
+        .and_then(|plane| p.ui_mask(window).map(|mask| (plane, mask)));
+    let mut masked = false;
     let mut tagged = false;
+    let mut recorded_hudless = None;
     let mut warped_for_present: Option<ID3D12Resource> = None;
     let path = crate::framewarp::generation_path(p.field_refused);
+    if crate::framewarp::active() {
+        // Say why no warp is recorded under DLSS-G; a recorded one says its own.
+        use crate::framewarp::{WarpState, note};
+        if hudless.is_some() && stretch {
+            note(WarpState::Stretched);
+        } else if path.is_none() {
+            note(if p.field_refused { WarpState::FieldRefused } else { WarpState::BlockedByFg });
+        }
+    }
     let mut work = crate::framewarp::WarpWork::default();
     let mut field = p.warp_field.take();
     let mut field_recorded = false;
@@ -2073,15 +2259,17 @@ fn streamline_frame(
         // layout holds a copy's read or bracketed to where one does; our
         // picture and input copies in their states of rest, left in them.
         unsafe {
-            if let Some(kept) = &hudless {
-                if stretch {
-                    let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
-                    crate::barriers::record_textures(list, &read);
-                    list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-                    crate::planes::record(host, list, kept, window, format, &shown.texture, format, false);
-                    list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
-                    crate::barriers::record_textures(list, &unread);
-                } else {
+            recorded_hudless = current_hudless(hudless.as_ref(), stretch, |kept| {
+                let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
+                crate::barriers::record_textures(list, &read);
+                list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                let drawn = crate::planes::record(host, list, kept, window, format, &shown.texture, format, false);
+                list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
+                crate::barriers::record_textures(list, &unread);
+                drawn
+            });
+            if !stretch {
+                if let Some(kept) = recorded_hudless {
                     let target = path.and_then(|path| {
                         let fw_in = crate::framewarp::WarpFrameInputs {
                             depth: inputs.copies.depth.clone(),
@@ -2135,6 +2323,22 @@ fn streamline_frame(
                 }
             }
         }
+        if let Some(((plane, viewed), mask)) = &ui
+            && crate::planes::can_composite(host, format)
+        {
+            let (read, unread) = crate::barriers::bracket(plane, crate::barriers::ACCESS_SHADER_RESOURCE);
+            // SAFETY: this queue owns the mask. Restore the title plane
+            // before host::present composites it into the actual back buffer.
+            unsafe {
+                crate::barriers::record_textures(list, &read);
+                list.ResourceBarrier(&[transition(mask, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                masked = crate::planes::record(
+                    host, list, mask, window, DXGI_FORMAT_R8_UNORM, &plane.texture, *viewed, false,
+                );
+                list.ResourceBarrier(&[transition(mask, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
+                crate::barriers::record_textures(list, &unread);
+            }
+        }
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
         tagged = crate::streamline::tag(
             frame,
@@ -2149,7 +2353,7 @@ fn streamline_frame(
                 state: INPUT_REST.0 as u32,
                 extent: extent(inputs.vectors_size[0], inputs.vectors_size[1]),
             },
-            hudless.as_ref().map(|kept| crate::streamline::Tag {
+            recorded_hudless.map(|kept| crate::streamline::Tag {
                 texture: kept,
                 state: PICTURE_REST.0 as u32,
                 extent: extent(window[0], window[1]),
@@ -2159,10 +2363,17 @@ fn streamline_frame(
                 state: crate::framewarp::field::REST.0 as u32,
                 extent: extent(f.size[0], f.size[1]),
             }),
+            ui.as_ref().filter(|_| masked).map(|(_, mask)| mask),
         );
     });
-    let has_hudless = hudless.is_some();
+    let has_hudless = recorded_hudless.is_some();
     p.retire(Box::new((hudless, inputs.copies.clone())));
+    if let Some(((plane, _), _)) = ui {
+        p.retire(Box::new(plane.texture.clone()));
+        if ran && (!masked || !tagged) {
+            p.refuse_ui_alpha();
+        }
+    }
     // NR can release its output on the very next present. Its own fence
     // covers evaluation, while this list has a later, independent fence.
     if shown.rest().is_some() {
@@ -2173,6 +2384,7 @@ fn streamline_frame(
     }
     if field_failed || (field_recorded && !tagged) {
         p.field_refused = true;
+        crate::framewarp::note(crate::framewarp::WarpState::FieldRefused);
         tracing::warn!("frame warp: distortion field unavailable, leaving DLSS-G unwarped until resize");
     } else {
         p.warp_field = field;
@@ -2212,7 +2424,10 @@ fn streamline_frame(
         );
         rearmed
     } else {
-        let Some(active) = crate::streamline::dlssg(true, count) else {
+        let Some(active) = crate::streamline::dlssg(true, count, masked) else {
+            if masked {
+                p.refuse_ui_alpha();
+            }
             return off(&mut earlier, &FAILED[Generator::Dlss.index()], "dlssg_on_failed");
         };
         active
@@ -2265,9 +2480,13 @@ fn streamline_frame(
         let mut last = held(&LAST);
         if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
             *last = Some(Instant::now());
+            let (skip_messages, dynamic_mfg_status_1) = crate::streamline::log_counts();
             tracing::info!(
                 status = format_args!("{status:#x}"),
                 presented_each = presented,
+                focused,
+                skip_messages,
+                dynamic_mfg_status_1,
                 most_generated = most,
                 hudless = has_hudless,
                 "DLSS frame generation: running"
@@ -2357,6 +2576,7 @@ pub(crate) fn before_resize() {
         p.reap();
         p.warp_field = None;
         p.field_refused = false;
+        crate::framewarp::clear_field_refused();
     }
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
@@ -2440,6 +2660,69 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+    use super::{AtomicU64, Duration, Instant, Relaxed, Shown, VecDeque, schedule_remaining};
+
+    #[test]
+    fn fsr_spacing_starts_when_the_first_present_is_submitted() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(32);
+        for preparation_ms in [0, 5, 23] {
+            let first = start + Duration::from_millis(preparation_ms);
+            let mut queue = VecDeque::new();
+            schedule_remaining(&mut queue, start, Some(first), interval, 1, &AtomicU64::new(0));
+            let (due, shown) = queue.pop_front().unwrap();
+            assert_eq!(due.saturating_duration_since(first), Duration::from_millis(16));
+            assert!(shown == Shown::Kept && queue.is_empty());
+        }
+    }
+
+    #[test]
+    fn fsr_later_pictures_share_the_first_present_deadline_origin() {
+        let start = Instant::now();
+        let first = start + Duration::from_millis(6);
+        let mut queue = VecDeque::new();
+        let dropped = AtomicU64::new(0);
+        schedule_remaining(&mut queue, start, Some(first), Duration::from_millis(32), 3, &dropped);
+        assert_eq!(dropped.load(Relaxed), 0);
+        for (ms, picture) in [(8, Shown::Generated(1)), (16, Shown::Generated(2)), (24, Shown::Kept)] {
+            assert!(queue.pop_front() == Some((first + Duration::from_millis(ms), picture)));
+        }
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn fsr_never_waits_for_a_generated_picture_that_was_not_submitted() {
+        let start = Instant::now();
+        let mut queue = VecDeque::new();
+        let dropped = AtomicU64::new(0);
+        for each in [1, 3] {
+            schedule_remaining(&mut queue, start, None, Duration::from_millis(32), each, &dropped);
+            assert!(queue.pop_front() == Some((start, Shown::Kept)) && queue.is_empty());
+        }
+        assert_eq!(dropped.load(Relaxed), 4);
+    }
+
+    #[test]
+    fn dlss_mask_requires_one_ui_plane_and_no_later_panel() {
+        use super::ui_alpha_plane;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let plane = (57, DXGI_FORMAT_R8G8B8A8_UNORM);
+        for back in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM] {
+            let mut panel = None;
+            assert_eq!(ui_alpha_plane(&[plane], back, &mut panel, || false), Some(plane));
+            assert_eq!(panel, Some(false));
+            assert_eq!(ui_alpha_plane(&[plane], back, &mut panel, || true), None);
+            assert_eq!(panel, Some(true));
+        }
+        let mut panel = None;
+        let skip = || -> bool { panic!("ordinary composite should decide panel visibility later") };
+        let back = DXGI_FORMAT_R8G8B8A8_UNORM;
+        assert_eq!(ui_alpha_plane::<i32>(&[], back, &mut panel, skip), None);
+        assert_eq!(ui_alpha_plane(&[plane, plane], back, &mut panel, skip), None);
+        assert_eq!(ui_alpha_plane(&[(57, DXGI_FORMAT_R10G10B10A2_UNORM)], back, &mut panel, skip), None);
+        assert_eq!(ui_alpha_plane(&[plane], DXGI_FORMAT_R16G16B16A16_FLOAT, &mut panel, skip), None);
+        assert_eq!(panel, None);
+    }
 
     #[test]
     fn guide_copy_brackets_queue_specific_srvs_on_the_recording_list() {
@@ -2650,6 +2933,27 @@ mod tests {
     }
 
     #[test]
+    fn a_reused_hudless_target_needs_a_draw_on_each_stretched_frame() {
+        use super::current_hudless;
+
+        let cached = Some(&42);
+        let mut calls = 0;
+        for succeeds in [true, false, true] {
+            let frame = current_hudless(cached, true, |target| {
+                assert_eq!(*target, 42);
+                calls += 1;
+                succeeds
+            });
+            assert_eq!(frame, if succeeds { cached } else { None });
+        }
+        assert_eq!(calls, 3);
+        // Neither the direct copy nor a missing target may invoke the plane pass.
+        assert_eq!(current_hudless(cached, false, |_| panic!()), cached);
+        assert_eq!(current_hudless::<u8>(None, false, |_| panic!()), None);
+        assert_eq!(current_hudless::<u8>(None, true, |_| panic!()), None);
+    }
+
+    #[test]
     fn reset_present_is_discarded_when_its_count_arrives() {
         let skip = AtomicBool::new(false);
         let mut history = 0;
@@ -2667,6 +2971,30 @@ mod tests {
         for invalid in [None, Some((1, 2, 1)), Some((0, 0, 1)), Some((0, u32::MAX, 1))] {
             assert_eq!(recent_presents(prior, true, invalid), 0);
         }
+    }
+
+    #[test]
+    fn plane_reuse_requires_matching_copy_shape_and_draw_format() {
+        use super::{D3D12_RESOURCE_DESC, Plane};
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let desc = D3D12_RESOURCE_DESC { Width: 256, Height: 128, MipLevels: 1, Format: format, ..Default::default() };
+        let old = Plane::new(1, format, desc);
+        assert!(old.matches(&Plane::new(2, format, D3D12_RESOURCE_DESC {
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, Alignment: 65536, ..desc
+        })));
+        assert!(!old.matches(&Plane::new(2, DXGI_FORMAT_B8G8R8A8_UNORM, desc)));
+        assert!(!old.matches(&Plane::new(2, format, D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM, ..desc
+        })));
+        assert!(!old.matches(&Plane::new(2, format, D3D12_RESOURCE_DESC {
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 2, Quality: 0 }, ..desc
+        })));
+        assert!(!old.matches(&Plane::new(2, format, D3D12_RESOURCE_DESC { MipLevels: 2, ..desc })));
+        assert!(!old.matches(&Plane::new(2, format, D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..desc })));
     }
 
     #[test]

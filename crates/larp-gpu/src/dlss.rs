@@ -145,7 +145,7 @@ pub fn render_pools_ready(width: u32, height: u32) {
     if BUDGETED_OUTPUT.set((width, height)).is_ok()
         && TAKEN.load(Relaxed) == NOT_TAKEN && SIZES.load(Relaxed) == 0
         && RESET_REQUEST.load(Relaxed) != 0
-        && let Some(scale) = dlss_mip_scale(selection(), None)
+        && let Some(scale) = early_mip_scale(selection(), None, crate::mip_bias::mode())
     {
         crate::mip_bias::set_scale(Some(scale));
     }
@@ -220,7 +220,7 @@ pub fn ask_scale(scale: f64) {
 pub fn reset_hooked(request: usize) {
     RESET_REQUEST.store(request, Relaxed);
     // Both upscaler hooks are installed and the title has not started.
-    if let Some(scale) = dlss_mip_scale(selection(), None) {
+    if let Some(scale) = early_mip_scale(selection(), None, crate::mip_bias::mode()) {
         crate::mip_bias::set_scale(Some(scale));
     }
 }
@@ -241,12 +241,20 @@ pub fn live() -> bool {
     NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
 }
 
+fn unavailable(asked: u32, why: &str, missing: &[OnceLock<String>]) -> String {
+    let detail = asked.checked_sub(1).and_then(|i| missing.get(i as usize)).and_then(OnceLock::get);
+    match detail {
+        Some(error) => format!("Not there: {why}. {}: {error}.", name(asked)),
+        None => format!("Not there: {why}."),
+    }
+}
+
 /// For the settings menu: how the upscaler stands against what was asked
 /// for: which answers (and FSR's version), why one asked is not there, or
 /// when what is asked is taken; empty with nothing to say.
 pub fn status() -> String {
     if let Some(why) = NOT_USED.get() {
-        return format!("Not there: {why}.");
+        return unavailable(ASKED_UPSCALER.load(Relaxed), why, &MISSING);
     }
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
@@ -317,11 +325,23 @@ pub(crate) fn on() -> bool {
     upscaler() != OWN
 }
 
+/// TAAU supplies no frame-generation inputs. Before the first selection
+/// only an explicit TAAU request counts. Auto can still be probing adapters.
+/// A live change takes effect at the same reset as the render targets.
+pub(crate) fn using_taau() -> bool {
+    taau_for(TAKEN.load(Relaxed), ASKED_UPSCALER.load(Relaxed))
+}
+
+fn taau_for(taken: u64, requested: u32) -> bool {
+    if taken == NOT_TAKEN { requested == OWN } else { upscaler_of(taken) == OWN }
+}
+
 // Tequila 94e3ef8: the first samplers can precede the first dispatch.
-// Use only the selected, available DLSS backend and replace the provisional
-// scale as soon as the title sizes its targets (including tile rounding).
-fn dlss_mip_scale(selected: u64, measured: Option<f32>) -> Option<f32> {
-    (upscaler_of(selected) == DLSS)
+// For auto-soft also cover selected FSR/XeSS backends. Replace the
+// provisional scale as soon as the title sizes its targets (tile rounding).
+fn early_mip_scale(selected: u64, measured: Option<f32>, mode: crate::mip_bias::Mode) -> Option<f32> {
+    let backend = upscaler_of(selected);
+    (backend == DLSS || (mode == crate::mip_bias::Mode::AutoSoft && matches!(backend, FSR | XESS)))
         .then(|| measured.unwrap_or_else(|| f32::from_bits(selected as u32)))
         .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
 }
@@ -377,7 +397,7 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     let render = scaled_size(width, height, scale, upscaler_of(selected));
     // The size hook can be installed even if the mode hook failed.
     if width > 0 && render.0 > 0 && NOT_USED.get().is_none()
-        && let Some(scale) = dlss_mip_scale(selected, Some(render.0 as f32 / width as f32))
+        && let Some(scale) = early_mip_scale(selected, Some(render.0 as f32 / width as f32), crate::mip_bias::mode())
     {
         crate::mip_bias::set_scale(Some(scale));
     }
@@ -387,8 +407,8 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
 fn scaled_size(width: i32, height: i32, scale: f32, backend: u32) -> (i32, i32) {
     // Scaled render targets must agree with the number of full 16x16 tiles.
     // For example, 3440x1440 Balanced rounded to 1995x835 in 0.6.2 (#807).
-    // Native DLAA uses the output rectangle itself, including 1080-line modes.
-    let unit = if backend == DLSS && scale == 1.0 { 1 } else { GRID };
+    // DLAA and FSR Native AA use the exact output rectangle, including 1080-line modes.
+    let unit = if matches!(backend, DLSS | FSR) && scale == 1.0 { 1 } else { GRID };
     let side = |output: i32| {
         let lines = (f64::from(output) * f64::from(scale) / f64::from(unit)).round() as i32;
         lines.min(output / unit).max(1) * unit
@@ -1477,21 +1497,51 @@ fn ensure_feature(
     }) {
         return (slot.feature.clone(), false);
     }
-    // A refused request can coexist with a different, prewarmed SR
-    // feature. A cache hit on the refusal must leave that fallback intact.
-    if slot.refused == Some(request) {
-        return (None, false);
-    }
-    let feature = {
+    slot.replace_incompatible(request, || {
         let _held = lock();
-        make_feature(ngx, ctx, raw, request).map(Arc::new)
+        make_feature(ngx, ctx, raw, request)
+    })
+}
+
+impl<T> FeatureSlot<T> {
+    fn replace_incompatible(&mut self, request: FeatureRequest, create: impl FnOnce() -> Option<T>) -> (Option<Arc<T>>, bool) {
+        // A cached refusal must leave any prewarmed fallback intact.
+        if self.refused == Some(request) {
+            return (None, false);
+        }
+        // Retire the slot's share before allocating the replacement. The last
+        // drop takes the NGX lock, so it must run before create acquires it.
+        // Submitted lists retain their own shares until the GPU is done.
+        drop(self.feature.take());
+        self.feature = create().map(Arc::new);
+        self.refused = self.feature.is_none().then_some(request);
+        (self.feature.clone(), true)
+    }
+}
+
+#[test]
+fn replacing_a_feature_retires_only_the_slot_before_creation() {
+    let request = FeatureRequest {
+        render: [1280, 720], output: [1920, 1080], quality: 1, auto_exposure: true, packed: None,
     };
-    slot.refused = feature.is_none().then_some(request);
-    let old = std::mem::replace(&mut slot.feature, feature.clone());
-    // Dropping the last share calls NGX and takes its lock.
-    drop(slot);
-    drop(old);
-    (feature, true)
+    for in_flight in [false, true] {
+        let mut slot = FeatureSlot { feature: Some(Arc::new(1)), refused: None };
+        let old = Arc::downgrade(slot.feature.as_ref().unwrap());
+        let list = in_flight.then(|| slot.feature.clone().unwrap());
+        let (new, attempted) = slot.replace_incompatible(request, || {
+            assert_eq!(old.upgrade().is_some(), in_flight);
+            Some(2)
+        });
+        assert!(attempted && new.as_deref() == Some(&2));
+        drop(list);
+        assert!(old.upgrade().is_none());
+        let (failed, attempted) = slot.replace_incompatible(request, || None);
+        assert!(failed.is_none() && attempted);
+        slot.install_standby(&Some(Arc::new(3)));
+        let (_, attempted) = slot.replace_incompatible(request, || panic!("cached refusal"));
+        assert!(!attempted);
+        assert_eq!(slot.feature.as_deref(), Some(&3));
+    }
 }
 
 fn release_idle(slot: &Mutex<FeatureSlot>) -> bool {
@@ -1935,6 +1985,21 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 list.hold(Box::new(feature));
                 evaluated_reset = result.map_err(crate::rr::eval_failed).ok();
                 if evaluated_reset.is_some() {
+                    // Report what the first successful RR evaluation actually
+                    // received, including optional inputs from outside the G-buffer.
+                    static RR_INPUTS: std::sync::Once = std::sync::Once::new();
+                    RR_INPUTS.call_once(|| {
+                        tracing::info!(
+                            world_to_view = wtv.is_some(),
+                            view_to_clip = vtc.is_some(),
+                            specular_hit_distance = guides.hit.is_some(),
+                            specular_motion_vectors = guides.specular_mv.is_some(),
+                            reactive_mask = rr_reactive.is_some(),
+                            packed = guides.packed,
+                            converted = guides.converted,
+                            "DLSS: first successful Ray Reconstruction inputs"
+                        );
+                    });
                     if !keep_sr_with_rr() {
                         release_idle(&ctx.feature);
                     } else if made && crate::enabled_by_default("LARP_RR_PREWARM_SR") {
@@ -2106,6 +2171,19 @@ mod tests {
     };
 
     #[test]
+    fn unavailable_reports_only_the_selected_runtime_error() {
+        use super::{DEFAULT, OnceLock, unavailable};
+        let errors = ["ngx", "ffx", "intel"].map(|s| OnceLock::from(s.to_owned()));
+        for (backend, detail) in [(DLSS, "DLSS: ngx"), (FSR, "FSR: ffx"), (XESS, "XeSS: intel")] {
+            assert_eq!(unavailable(backend, "none", &errors), format!("Not there: none. {detail}."));
+        }
+        for backend in [DEFAULT, OWN, 4] {
+            assert_eq!(unavailable(backend, "none", &errors), "Not there: none.");
+        }
+        assert_eq!(unavailable(DLSS, "no hooks", &[OnceLock::new()]), "Not there: no hooks.");
+    }
+
+    #[test]
     fn frame_history_forwards_the_evaluated_reset_across_gaps_and_switches() {
         use super::{AtomicU64, evaluate_with_history};
         let sr = AtomicU64::new(0);
@@ -2259,6 +2337,20 @@ mod tests {
     }
 
     #[test]
+    fn fsr_native_preserves_the_output_only_at_exact_scale() {
+        let render = |console, scale| {
+            let scale = resolved_scale(scale, console, FSR, Some((1920, 1080)));
+            scaled_size(1920, 1080, scale, FSR)
+        };
+        assert_eq!(render(Console::SeriesX, 1.0), (1920, 1080));
+        assert_eq!(render(Console::SeriesX, 1.0_f32.next_down()), (1920, 1072));
+        assert_eq!(render(Console::SeriesX, 0.77), (1472, 832));
+        assert_eq!(render(Console::SeriesX, QUALITY), (1280, 720));
+        assert_eq!(render(Console::SeriesS, 1.0), (1280, 720));
+        assert_eq!(scaled_size(1920, 1080, 1.0, XESS), (1920, 1072));
+    }
+
+    #[test]
     fn scaled_reflection_buffers_have_no_partial_tiles() {
         assert_eq!(scaled_size(3440, 1440, 0.58, DLSS), (2000, 832));
         assert_eq!(scaled_size(2560, 1440, 0.58, DLSS), (1488, 832));
@@ -2320,17 +2412,46 @@ mod tests {
     }
 
     #[test]
-    fn early_mip_scale_tracks_only_dlss_then_uses_the_aligned_width() {
+    fn early_mip_scale_tracks_eligible_backends_then_uses_the_aligned_width() {
+        use crate::mip_bias::Mode;
         let selected = |backend: u32| (u64::from(backend) << super::UPSCALER_SHIFT) | u64::from(QUALITY.to_bits());
-        assert_eq!(super::dlss_mip_scale(selected(DLSS), None), Some(QUALITY));
-        let measured = 848.0 / 1280.0;
-        assert_eq!(super::dlss_mip_scale(selected(DLSS), Some(measured)), Some(measured));
-        for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
-            assert_eq!(super::dlss_mip_scale(selected(DLSS), Some(invalid)), None);
+        for mode in [Mode::Auto, Mode::AutoSoft, Mode::Off, Mode::Offset(-0.5)] {
+            for backend in [OWN, DLSS, FSR, XESS] {
+                let scale = |r| super::early_mip_scale(selected(backend), r, mode);
+                let early = backend == DLSS || (backend != OWN && mode == Mode::AutoSoft);
+                let measured = 1712.0 / 2560.0;
+                assert_eq!(scale(None), early.then_some(QUALITY));
+                assert_eq!(scale(Some(measured)), early.then_some(measured));
+                for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+                    assert_eq!(scale(Some(invalid)), None);
+                }
+            }
         }
-        for backend in [OWN, FSR, XESS] {
-            assert_eq!(super::dlss_mip_scale(selected(backend), None), None);
-            assert_eq!(super::dlss_mip_scale(selected(backend), Some(measured)), None);
+    }
+
+    #[test]
+    fn auto_waits_for_the_first_upscaler_selection_before_blocking_frame_generation() {
+        let auto = super::DEFAULT;
+        let selected = |backend: u32| (u64::from(backend) << super::UPSCALER_SHIFT) | u64::from(QUALITY.to_bits());
+        // Before probing finishes, no ready backend does not imply TAAU.
+        assert!(!super::taau_for(super::NOT_TAKEN, auto));
+        // Once the title has received a backend, that answer wins over Auto.
+        assert!(super::taau_for(selected(OWN), auto));
+        for backend in [DLSS, FSR, XESS] {
+            assert!(!super::taau_for(selected(backend), auto));
+        }
+    }
+
+    #[test]
+    fn taau_blocks_frame_generation_only_while_selected() {
+        let selected = |backend: u32| (u64::from(backend) << super::UPSCALER_SHIFT) | u64::from(QUALITY.to_bits());
+        assert!(super::taau_for(super::NOT_TAKEN, OWN));
+        for backend in [DLSS, FSR, XESS] {
+            assert!(!super::taau_for(super::NOT_TAKEN, backend));
+            // Neither direction of a pending F10 change takes effect early.
+            assert!(!super::taau_for(selected(backend), OWN));
+            assert!(super::taau_for(selected(OWN), backend));
+            assert!(!super::taau_for(selected(backend), backend));
         }
     }
 

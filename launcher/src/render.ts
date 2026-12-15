@@ -10,6 +10,7 @@ import {
   isBinarySwitchDef,
   launchFields,
   pathFields,
+  lowVramDlaa,
   renderDimensions,
   segmentedTitleControls,
   titleSwitchOff,
@@ -101,6 +102,21 @@ function isNvidiaGpu(): boolean {
   return vendor(state.hardware) === 'nvidia'
 }
 
+// Keep workstation models and suffixes in sync with dlss/nr/runtime.rs.
+function neuralRenderingGpu(gpu: string): boolean {
+  const name = gpu.replace(/\0+$/, '').replace(/[ \t\n\r\f]+/g, ' ').replace(/^ | $/g, '')
+  if (!/^(?:NVIDIA )?RTX /i.test(name)) {
+    const match = /(?:^| )GeForce (.*)$/i.exec(name)
+    return match !== null && /^RTX [2-5]0[1-9]\d(?:Ti|D)?(?: |$)/i.test(match[1])
+  }
+  const workstation = name.replace(/^(?:NVIDIA )?RTX /i, '')
+  if (/^PRO (?:6000 Blackwell (?:Max-Q )?Workstation|4000 Blackwell SFF) Edition$/i.test(workstation)) return true
+  const model = workstation.replace(/ (?:Laptop|Mobile)(?: GPU)?$/i, '')
+  return /^(?:A400|A500|A1000(?: 6GB)?|A2000(?: (?:8|12)GB)?|A3000(?: 12GB)?|A4000|A4500|A5000|A5500|A6000)$/i.test(model)
+    || /^(?:2000|3000|3500|4000(?: SFF)?|5000|6000) Ada(?: Generation)?$/i.test(model)
+    || /^PRO (?:500|1000|2000|3000|4000|4500|5000|6000) Blackwell(?: Generation)?$/i.test(model)
+}
+
 function isIntelGpu(): boolean {
   return vendor(state.hardware) === 'intel'
 }
@@ -110,6 +126,7 @@ function selectedRuntimes() {
     upscaler: settingValue('upscaler'), generator: settingValue('frame_generator'),
     generation: settingValue('frame_generation'), rr: settingValue('ray_reconstruction'),
     int8: state.config.launch.dlssInt8 !== 'off', unlocker: state.config.launch.useMfgUnlocker,
+    frameWarp: settingValue('frame_warp'),
   }, state.boot?.platform?.agility)
 }
 
@@ -203,6 +220,7 @@ function runtimeNote(id: 'dlss' | 'xess'): string {
 
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): { disabled: boolean; offHint?: string } {
+  if (key === 'mipBias' && state.config.launch.autoMipBias) return { disabled: true }
   if (state.config?.linux?.pins && Object.hasOwn(state.config.linux.pins, key)) {
     return { disabled: true, offHint: t('Pinned in Settings → Game & Launcher') }
   }
@@ -214,6 +232,18 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   const fgOff = fg === 'default' || fg === 'off'
   const gen = settingValue('frame_generator')
 
+  if (key === 'frame_warp' || key === 'frame_warp_reach') {
+    // A saved conflict can be switched off, but its reach cannot be adjusted.
+    const enabled = settingValue('frame_warp') === 'on'
+    if (key === 'frame_warp' && enabled) return { disabled: false }
+    if (!isNvidiaGpu()) return { disabled: true, offHint: t(friendlyDescriptions.frame_warp) }
+    if (up === 'off') return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
+    const dlssGen = gen === 'dlss' || gen === 'default' // Auto selects DLSS on NVIDIA.
+    if (!fgOff && !dlssGen) {
+      return { disabled: true, offHint: t('Frame Warp with Frame Generation requires DLSS Frame Generation.') }
+    }
+    if (key === 'frame_warp_reach' && !enabled) return { disabled: true }
+  }
   if (key === 'neural_rendering' || key === 'neural_rendering_scale') {
     // A stale preference must always be switchable off. The runtime checks
     // the selected adapter, model signature and driver before collecting guides.
@@ -222,7 +252,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (state.boot?.platform?.runnerChoices?.length !== 0) {
       return { disabled: true, offHint: t(friendlyDescriptions.neural_rendering) }
     }
-    if (state.hardware?.vendorId !== 0x10de || !/(?:^|\s)GeForce\s+RTX\s+[2-5]0[1-9]\d(?:Ti|D)?(?:\s|$)/i.test(state.hardware.gpu ?? '')) {
+    if (state.hardware?.vendorId !== 0x10de || !neuralRenderingGpu(state.hardware.gpu ?? '')) {
       return { disabled: true, offHint: t(friendlyDescriptions.neural_rendering) }
     }
     if (!['default', 'dlss', 'fsr', 'xess'].includes(up)) {
@@ -249,6 +279,9 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (sharp === 'off') {
       return { disabled: true, offHint: t('Only when Upscaler Sharpening is on.') }
     }
+  }
+  if (up === 'off' && !fgOff && (key === 'frame_generator' || key === 'useMfgUnlocker')) {
+    return { disabled: true, offHint: t('Frame generation is inactive with TAAU. Choose DLSS, FSR or XeSS as the upscaler.') }
   }
   if (key === 'frame_generator') {
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to choose DLSS, FSR, or XeSS.') }
@@ -334,7 +367,7 @@ function defaultResolutionLabel(): string {
 
 function renderResolutionSelectHtml(id: string): string {
   const resDef = state.definitions.get('resolution')
-  const choices = resDef?.choices ?? ['1280x720', '1600x900', '1920x1080', '2560x1440', '3840x2160']
+  const choices = resDef?.choices ?? ['1280x720', '1600x900', '1920x1080', '2560x1080', '2560x1440', '3840x2160']
   const current = state.config.launch.resolution
   const opts: [string, string][] = [
     ['default', state.boot?.platform?.runnerChoices.length ? t('Inherit') : defaultResolutionLabel()],
@@ -368,6 +401,12 @@ function choicesFor(key: string, choices: string[]): string[] {
   return key === 'upscaler_mode' && !nativeAvailable() ? choices.filter(c => c !== 'native') : choices
 }
 
+export function dlaaMemoryHint(): string | undefined {
+  if (lowVramDlaa(state.hardware?.vramBytes, isNvidiaGpu(), settingValue('upscaler'), displayChoice('upscaler_mode'))) {
+    return 'DLAA can increase video memory pressure on this GPU. Try Quality if the game stutters.'
+  }
+}
+
 function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   const def = state.definitions.get('upscaler_mode')
   disabled ||= !!state.config?.linux?.pins.upscaler_mode
@@ -377,7 +416,7 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   const backend = settingValue('upscaler')
   const opts = ['default', ...choices].map(mode => {
     const label = mode === 'default' ? t('Auto') : formatChoiceLabel(mode)
-    const size = renderDimensions(profile, resolution, mode, backend, isNvidiaGpu())
+    const size = renderDimensions(profile, resolution, mode, backend, isNvidiaGpu(), state.config.launch.ultrawide)
     return [mode, size ? `${label} · \u2066${size}\u2069` : label]
   })
   return `
@@ -398,7 +437,8 @@ function renderTitleSettingRow(def: Definition): string {
   const desc = dim.disabled && dim.offHint ? dim.offHint
     : def.key === 'upscaler_mode' && isSeriesS() && !nativeAvailable()
       ? 'Series S DLAA requires DLSS and a resolution up to 2560×1440.'
-      : friendlyDescriptions[def.key] ?? def.description
+      : (def.key === 'upscaler_mode' && !dim.disabled ? dlaaMemoryHint() : undefined)
+        ?? friendlyDescriptions[def.key] ?? def.description
 
   let controlHtml = ''
   let cellClass = 'setting-control-cell'

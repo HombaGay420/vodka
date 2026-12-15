@@ -1,4 +1,4 @@
-//! `LARP_HEAP_DIRECT=1` (opt-in, default off; LarpCity #5707, after Nipeno's
+//! `LARP_HEAP_DIRECT` (automatic; LarpCity #5707, after Nipeno's
 //! `RicerBoy/DropItLikeItsHot#289` design): the fed heap's card buffer in
 //! card memory the CPU maps (GPU_UPLOAD, `Shadow::fed_copy`), and an
 //! announcement written into it in place where that is as safe as the
@@ -59,16 +59,22 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
-/// `LARP_HEAP_DIRECT=1` (opt-in, default off): whether the fed heap is requested
-/// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU
-/// upload heaps fall back to the copy queue regardless. Read once.
+/// Opt-in CPU-mapped card memory (`LARP_HEAP_DIRECT=1|on|true|auto`;
+/// adapted from VGLALALA/vodka-rdna#79, @ddxsuperman). Defaults off because
+/// the parallel `written_sharded` path measured higher mean/1%-low FPS and
+/// lower P95/P99 latency on 6C/12T CPU-bound city runs. Read once.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_HEAP_DIRECT").is_ok_and(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-        })
+    *ON.get_or_init(|| requested(std::env::var("LARP_HEAP_DIRECT").ok().as_deref()))
+}
+
+fn requested(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1"
+            || v.eq_ignore_ascii_case("auto")
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
     })
 }
 
@@ -368,7 +374,7 @@ pub(super) fn line(frames: f64) {
     }
     let all = c[0] + c[2] + c[4];
     tracing::info!(
-        "the fed graphics heap written in place (LARP_HEAP_DIRECT=1) per frame: {:.0} ranges ({:.2} MB); \
+        "the fed graphics heap written in place (LARP_HEAP_DIRECT) per frame: {:.0} ranges ({:.2} MB); \
          queued instead, a copy into the stripe still pending {:.1} ({:.3} MB), \
          the stripe seen by a submission in flight {:.1} ({:.3} MB); {:.2} % in place",
         c[0] as f64 / frames,
@@ -399,6 +405,61 @@ mod tests {
         marks.sent([(at as u64, len)].into_iter(), 5);
         assert_eq!(marks.check(SPAN, SPAN + 1, 4, 5), Verdict::CopyPending);
         assert_eq!(marks.check(SPAN, SPAN + 1, 5, 5), Verdict::InPlace);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 staging arena"]
+    fn a_coalesced_copy_holds_every_stripe_it_grew_into() {
+        // The feed and its direct marks are process-wide. Use a fresh feed,
+        // even when other hardware tests have already submitted work.
+        const CHILD: &str = "LARP_TEST_DIRECT_STRIPES";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let title = vec![0x5a_u8; 5 * SPAN];
+        let mut mapped = vec![0_u8; title.len()];
+        let start = title.as_ptr() as usize;
+        let want = super::super::feed().staging.cut(8192).err().unwrap();
+        let mut made = Some(want.make().expect("D3D12 upload arena"));
+        let mut feed = super::super::feed();
+        feed.direct = mapped.as_mut_ptr() as usize;
+        super::start(title.len());
+        let marks = super::MARKS.get().unwrap();
+        marks.sent([(0, title.len() as u64)].into_iter(), 1);
+        let mut queue = |at, len| {
+            assert!(feed.queue(start, start + at, start + at + len, &mut made).is_ok());
+        };
+        // Two consecutive staging allocations merge across a stripe.
+        queue(SPAN - 8192, 8192);
+        queue(SPAN, 8192);
+        // A later snapshot also fits in the 16-byte arena padding of
+        // the previous piece, crossing into a stripe it did not cover.
+        queue(3 * SPAN - 4100, 4097);
+        queue(3 * SPAN - 4099, 4105);
+        assert_eq!(feed.queued.len(), 2);
+        assert_eq!((feed.queued[0].pieces, feed.queued[0].len), (2, 16384));
+        assert_eq!((feed.queued[1].pieces, feed.queued[1].len), (1, 4106));
+        let check = |i, done| marks.check(i * SPAN, i * SPAN + 1, done, 2);
+        assert_eq!([check(1, 1), check(3, 1)], [Verdict::CopyPending; 2]);
+        assert_eq!(check(4, 1), Verdict::InPlace);
+        marks.sent(feed.queued.iter().map(|q| (q.at, q.len)), 2);
+        for i in 0..4 {
+            assert_eq!(check(i, 1), Verdict::CopyPending);
+            assert_eq!(check(i, 2), Verdict::InPlace);
+        }
+        feed.direct = 0;
     }
 
     #[test]
@@ -509,6 +570,17 @@ mod tests {
             }
         }
         assert!(seen_by_waiting_call > 0);
+    }
+
+    #[test]
+    fn direct_is_opt_in_by_default() {
+        assert!(!super::requested(None));
+        for value in ["auto", "1", "on", " TRUE "] {
+            assert!(super::requested(Some(value)), "{value}");
+        }
+        for value in ["0", "off", " false ", "OFF", "unknown"] {
+            assert!(!super::requested(Some(value)), "{value}");
+        }
     }
 
     #[test]

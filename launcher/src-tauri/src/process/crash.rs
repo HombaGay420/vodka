@@ -15,6 +15,7 @@ pub(crate) struct Crash {
     pub(super) id: &'static str,
     exit_code: Option<u32>,
     faulting_module: Option<String>,
+    device_removal_reason: Option<&'static str>,
     likely_cause: &'static str,
     next_steps: Vec<&'static str>,
     confidence: Confidence,
@@ -46,12 +47,15 @@ struct Evidence<'a> {
     code: u32,
     module: Option<&'a str>,
     header: &'a str,
+    llvm_cast: bool,
     import: Option<&'a str>,
     startup: Option<StartupError>,
     image: Option<ImageError>,
     panic: bool,
+    compiler_error: bool,
     archive: bool,
     watchdog: bool,
+    nvidia_pair: bool,
 }
 
 struct Rule(
@@ -80,12 +84,14 @@ const RULES: &[Rule] = &[
     Rule("import", |e| e.import.is_some(), Likely, "A function required by the game was unavailable.", &[LOGS, VERIFY, UPDATE]),
     Rule("gpu", |e| matches!(e.code, 0x887a_0005..=0x887a_0007) || e.header.starts_with("host gpu failure:"), Likely, "The graphics device stopped responding or became unavailable.", &[SYSTEM, PROFILE]),
     Rule("commit-limit", |e| e.header.starts_with("windows commit limit reached"), Likely, "Virtual memory ran out.", &["Close memory-intensive apps.", if crate::platform::WRAPPED { "Check available RAM and swap in System." } else { "Check that Windows manages the paging file and has free disk space." }]),
+    Rule("llvm-cast", |e| e.llvm_cast, Likely, "LLVM aborted after an invalid cast (0xC0000409). Include launcher.log in your report.", &[LOGS]),
     Rule("llvm-memory", |e| e.header.starts_with("llvm error: out of memory"), Likely, "The compiler ran out of memory.", &["Close memory-intensive apps.", SYSTEM]),
     Rule("agility", |e| e.startup == Some(StartupError::Agility), Likely, "Direct3D reported an invalid SDK configuration.", &[if crate::platform::WRAPPED { "Check the runner and vkd3d-proton in System." } else { "Check the Agility SDK under Components in System." }]),
     Rule("d3d12", |e| matches!(e.startup, Some(StartupError::D3d12(_) | StartupError::EnhancedBarriers)), Likely, "Direct3D 12 could not start with the required features.", &[SYSTEM, LOGS]),
     Rule("game-build", |e| e.startup == Some(StartupError::GameBuild), Likely, "VODKA could not recognize this game build.", &[VERIFY, UPDATE]),
     Rule("malformed-image", |e| e.image == Some(ImageError::Malformed), Likely, "VODKA could not read the executable image.", &[SYSTEM, VERIFY]),
     Rule("load-image", |e| e.image == Some(ImageError::Load), Likely, "Windows could not load the cached game image.", &[LOGS, VERIFY, UPDATE]),
+    Rule("compiler-error", |e| e.compiler_error, Likely, "The compiler reported an internal error and stopped.", &[LOGS, UPDATE]),
     Rule("panic", |e| e.panic, Likely, "VODKA stopped on an internal error.", &[UPDATE]),
     Rule("archive", |e| e.archive, Likely, "The game repeatedly failed to read an archive.", &[VERIFY, "Check the storage drive for errors."]),
     Rule("watchdog", |e| e.watchdog, Likely, "The game may have timed out waiting for a frame or shader compilation.", &["Try Play again to reuse completed shaders.", "Close memory-intensive apps."]),
@@ -93,6 +99,7 @@ const RULES: &[Rule] = &[
     Rule("frame-gen", |e| e.code == ACCESS && matches!(e.module, Some("nvwgf2umx.dll" | "sl.interposer.dll" | "mfgunlocker.dll")), Likely, "The crash occurred in a graphics driver or frame generation component.", &[FRAME_GEN, SYSTEM]),
     Rule("access", |e| e.code == ACCESS, Unknown, "The game tried to access invalid memory. The cause is unknown.", &[LOGS, SYSTEM]),
     Rule("instruction", |e| e.code == 0xc000_001d, Unknown, "The processor encountered an invalid instruction.", &[SYSTEM, "Include your CPU model in the report."]),
+    Rule("nvidia-breakpoint", |e| e.nvidia_pair, Unknown, "An access violation in the NVIDIA driver (nvwgf2umx.dll, 0xC0000005) preceded the game breakpoint (0x80000003). Include launcher.log in your report.", &[LOGS]),
     Rule("breakpoint", |e| e.code == 0x8000_0003, Unknown, "The game stopped at a breakpoint or a failed internal check.", &[LOGS, VERIFY]),
     Rule("cpp", |e| e.code == 0xe06d_7363, Unknown, "The game or one of its components could not handle a C++ exception.", &[LOGS, UPDATE]),
     Rule("dxr", |e| e.code == 78, Likely, "The game could not use hardware ray tracing.", &[SYSTEM]),
@@ -123,6 +130,10 @@ pub(super) fn classify(
     });
     let evidence = Evidence {
         code: hex,
+        llvm_cast: hex == 0xc000_0409
+            && tail.is_empty()
+            && diagnostics.panic.is_none()
+            && diagnostics.llvm_invalid_cast(),
         module,
         header: lower_header.strip_prefix("larp: ").unwrap_or(&lower_header),
         import,
@@ -130,9 +141,22 @@ pub(super) fn classify(
         image: (hex == 1 && tail.is_empty() && diagnostics.panic.is_none())
             .then_some(diagnostics.image_error)
             .flatten(),
+        compiler_error: hex == 0xc000_0409
+            && diagnostics.terminal_compiler_error
+            && diagnostics.panic.is_none()
+            && tail.is_empty(),
         panic: matches!(hex, 101 | 0xc000_0409)
             && ((diagnostics.panic.is_some() && tail.is_empty())
                 || tail.starts_with("larp: panic on thread ")),
+        nvidia_pair: hex == 0x8000_0003
+            && diagnostics
+                .nvidia_breakpoint
+                .is_some_and(|at| at.elapsed() <= std::time::Duration::from_secs(5))
+            && diagnostics.panic.is_none()
+            && lower_header.strip_prefix("larp: ").unwrap_or(&lower_header)
+                == super::evidence::NVIDIA_REPORT
+            && !super::commit_failure(&lower)
+            && !lower.contains("llvm error: out of memory"),
         archive: diagnostics.archive_hint(Kind::Play, code).is_some(),
         watchdog: matches!(hex, ACCESS | 0x8000_0003)
             && site.is_some_and(|(name, offset)| {
@@ -154,6 +178,11 @@ pub(super) fn classify(
         id,
         exit_code,
         faulting_module: module.map(str::to_owned),
+        device_removal_reason: if hex == 0x887a_0005 {
+            super::removal_reason(header)
+        } else {
+            None
+        },
         likely_cause,
         next_steps,
         confidence,
@@ -186,6 +215,33 @@ mod tests {
             d.startup_error(Kind::Play, code, &tail),
             vendor,
         )
+    }
+
+    #[test]
+    fn fast_fail_needs_a_terminal_compiler_error_without_a_stronger_fault() {
+        let marker = "internal compiler error, abnormal program termination";
+        let stamped = format!("2026-12-14T11:24:59.003Z  {marker}");
+        let code = 0xc000_0409;
+        assert_eq!(
+            card(code, &["loading", marker, ""], None).id,
+            "compiler-error"
+        );
+        assert_eq!(card(code, &[&stamped], None).id, "compiler-error");
+        assert_ne!(card(1, &[marker], None).id, "compiler-error");
+        assert_ne!(
+            card(code, &[marker, "continued"], None).id,
+            "compiler-error"
+        );
+        assert_ne!(
+            card(code, &[&format!("title said: {marker}")], None).id,
+            "compiler-error"
+        );
+        assert_eq!(
+            card(code, &["thread panicked at src/lib.rs", marker], None).id,
+            "panic"
+        );
+        let fault = "larp: unhandled exception 0xc0000409 at game.exe+0x100";
+        assert_ne!(card(code, &[fault, marker], None).id, "compiler-error");
     }
 
     #[test]
@@ -232,6 +288,46 @@ mod tests {
     }
 
     #[test]
+    fn llvm_cast_requires_the_terminal_pair_and_a_matching_fast_fail() {
+        let header = "Program aborted due to an unhandled Error:";
+        let cast = "Invalid cast (Producer: 'LLVM7.0.1' Reader: 'LLVM 7.0.1')";
+        let code = 0xc000_0409;
+        let pair = [header, cast];
+        assert_eq!(card(code, &pair, None).id, "llvm-cast");
+        assert_ne!(card(1, &pair, None).id, "llvm-cast");
+        for lines in [
+            vec![header],
+            vec![cast],
+            vec![header, "progress", cast],
+            vec![header, cast, "progress"],
+            vec![header, "title said: Invalid cast"],
+            vec!["panicked at src/lib.rs:5", header, cast],
+            vec![
+                "larp: unhandled exception 0xc0000409 at other.dll+0x1234",
+                header,
+                cast,
+            ],
+        ] {
+            assert_ne!(card(code, &lines, None).id, "llvm-cast", "{lines:?}");
+        }
+        let mut d = Diagnostics::default();
+        for text in pair {
+            d.observe(
+                Kind::Play,
+                &Line {
+                    source: "stdout",
+                    text: text.into(),
+                },
+                &text.to_ascii_lowercase(),
+            );
+        }
+        assert_ne!(
+            classify(Some(code as i32), &d, "", None, None).id,
+            "llvm-cast"
+        );
+    }
+
+    #[test]
     fn code_only_rules_do_not_invent_a_module_or_driver_version() {
         for (code, expected) in [
             (0x8000_0003, "breakpoint"),
@@ -266,6 +362,24 @@ mod tests {
         assert_eq!(value["confidence"], "unknown");
         assert!(value["likelyCause"].is_string());
         assert!(value["nextSteps"].as_array().unwrap().len() >= 2);
+    }
+
+    #[test]
+    fn device_removal_card_keeps_only_the_verified_reason() {
+        let header =
+            "larp: host GPU failure: Present; device removed: Problema interno (0x887A0020)";
+        let crash = card(0x887a_0005, &[header], None);
+        let value = serde_json::to_value(crash).unwrap();
+        assert_eq!(
+            value["deviceRemovalReason"],
+            "DXGI_ERROR_DRIVER_INTERNAL_ERROR (0x887A0020)"
+        );
+        assert_eq!(card(1, &[header], None).device_removal_reason, None);
+        let debug = header.replace("device removed:", "debug layer:");
+        assert_eq!(
+            card(0x887a_0005, &[&debug], None).device_removal_reason,
+            None
+        );
     }
 
     #[test]

@@ -239,6 +239,10 @@ pub(crate) struct Facts {
     #[cfg(windows)]
     pub(crate) vendor: u32,
     pub(crate) vram_gb: f64,
+    #[cfg(windows)]
+    pub(crate) mesh_shaders: Option<bool>,
+    #[cfg(windows)]
+    pub(crate) dxr_1_1: Option<bool>,
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.
     #[cfg(windows)]
     pub(crate) nvidia_driver: Option<(u32, u32)>,
@@ -325,6 +329,20 @@ pub(crate) fn check_game_executable(exe: &Path) -> Check {
             format!(
                 "Could not read a valid header from {name}. Check the game folder and verify the executable."
             ),
+        );
+    }
+    // Check an existing title DLL without requiring it on every build.
+    let dll = "xboxbvhbuilder.dll";
+    let path = game_dir.join(dll);
+    if path.exists()
+        && (fs::File::open(&path).and_then(|mut f| f.read_exact(&mut header)).is_err()
+            || !header.starts_with(b"MZ"))
+    {
+        return Check::new(
+            "gamefiles",
+            title,
+            Status::Bad,
+            format!("Could not read a valid header from {dll}. Verify this file in the selected game folder."),
         );
     }
     let missing: Vec<&str> = GAME_FILES
@@ -736,6 +754,15 @@ mod shared_tests {
         let mut header = [0; 64];
         header[..2].copy_from_slice(b"MZ");
         fs::write(exe, header).unwrap();
+        assert_eq!(check_game_files(temp.path()).status, Status::Ok);
+        let dll = temp.path().join("xboxbvhbuilder.dll");
+        for invalid in [b"".as_slice(), b"MZ", &[0; 64]] {
+            fs::write(&dll, invalid).unwrap();
+            let check = check_game_files(temp.path());
+            assert_eq!(check.status, Status::Bad);
+            assert!(check.detail.contains("xboxbvhbuilder.dll"));
+        }
+        fs::write(&dll, header).unwrap();
         assert_eq!(check_game_files(temp.path()).status, Status::Ok);
         fs::remove_file(temp.path().join(GAME_FILES[0].0)).unwrap();
         let missing = check_game_files(temp.path());

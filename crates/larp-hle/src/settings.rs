@@ -64,6 +64,20 @@ struct Opt {
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
+        // Zero means unpaced host waits. Never set the simulation timer to zero.
+        self.selected_value().filter(|&v| self.def.key != "frame_rate" || v != 0.0)
+    }
+
+    // Only the frame clock needs the effective override and unlimited handling.
+    fn live_block_value(&self) -> Option<f64> {
+        if self.def.key == "frame_rate" {
+            self.written().or(self.title)
+        } else {
+            self.running.map(|i| self.def.choices[i].value).or(self.title)
+        }
+    }
+
+    fn selected_value(&self) -> Option<f64> {
         self.env
             .as_ref()
             .map(|e| e.1)
@@ -142,6 +156,24 @@ pub fn first_person_fov() -> Option<f32> {
     (degrees != 0).then_some(f32::from(degrees))
 }
 
+// The menu writes only the choice. The weather thread owns all game memory changes.
+static RAIN_FIX: AtomicU8 = AtomicU8::new(0);
+static RAIN_HOOK: AtomicBool = AtomicBool::new(false);
+
+/// None follows the launcher, so its environment value never locks F10.
+pub fn rain_fix() -> Option<bool> {
+    match RAIN_FIX.load(Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Called once during startup, after the weather update hook is ready.
+pub fn set_rain_hook_available() {
+    RAIN_HOOK.store(true, Ordering::Relaxed);
+}
+
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -198,6 +230,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .parse::<f64>()
             .ok()
             .filter(|v| (0.33..=1.0).contains(v)),
+        Target::Field { .. } if s.key == "frame_rate" && text.trim().eq_ignore_ascii_case("unlimited") => Some(0.0),
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -227,7 +260,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the option's own values, by its text.
         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
-        Target::FrameWarp => larp_gpu::framewarp::Mode::parse(&text).map(|m| f64::from(m as u8)),
+        // `frame_warp` is intentionally settings-only (`env: None`).
+        Target::FrameWarp => None,
+        // Degrees, using the exact same parse + clamp policy as `larp_gpu::framewarp`.
+        Target::FrameWarpReach => larp_gpu::framewarp::parse_reach_env(&text).map(f64::from),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three.
         Target::FrameGeneration => match text.trim() {
@@ -261,7 +297,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             }
             _ => None,
         },
-        Target::FirstPersonFov | Target::NeuralRendering | Target::NeuralRenderingScale => None,
+        Target::FirstPersonFov | Target::NeuralRendering | Target::NeuralRenderingScale | Target::RainFix => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
@@ -288,6 +324,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameWarp => larp_gpu::framewarp::set_mode(larp_gpu::framewarp::Mode::from_u8(
             value.unwrap_or(0.0) as u8,
         )),
+        Target::FrameWarpReach => larp_gpu::framewarp::set_reach(value.map(|v| v as f32)),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
@@ -319,6 +356,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
+        Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
@@ -328,8 +366,12 @@ fn ours(target: Target, value: Option<f64>) {
 /// for the menu, empty with nothing to say.
 fn ours_status(target: Target) -> String {
     match target {
+        Target::RainFix if !RAIN_HOOK.load(Ordering::Relaxed) => {
+            "Rain Fix unavailable. Requires the weather hook for build 1.0.2.1.".into()
+        }
+        Target::RainFix => String::new(),
         Target::Reflex => larp_gpu::reflex::status(),
-        Target::FrameWarp => larp_gpu::framewarp::status(),
+        Target::FrameWarp | Target::FrameWarpReach => larp_gpu::framewarp::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
@@ -454,7 +496,7 @@ pub fn load(path: PathBuf) {
     for o in &opts {
         ours(o.def.target, o.written());
         if o.def.key == "frame_rate" {
-            larp_gpu::frame::configure_fps(o.written().map(|v| v.round() as u32));
+            larp_gpu::frame::configure_fps(o.selected_value().map(|v| v.round() as u32));
         }
     }
     install(path, file, opts);
@@ -742,6 +784,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             Target::UpscalerScale
             | Target::Reflex
             | Target::FrameWarp
+            | Target::FrameWarpReach
             | Target::Upscaler
             | Target::Sharpening
             | Target::Sharpener
@@ -759,7 +802,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => None,
+            | Target::PanelScale
+            | Target::RainFix => None,
         }
     }
 }
@@ -782,6 +826,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             Target::UpscalerScale
             | Target::Reflex
             | Target::FrameWarp
+            | Target::FrameWarpReach
             | Target::Upscaler
             | Target::Sharpening
             | Target::Sharpener
@@ -799,7 +844,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => {}
+            | Target::PanelScale
+            | Target::RainFix => {}
         }
     }
 }
@@ -942,17 +988,21 @@ pub unsafe fn applying(block: *mut u8) {
 }
 
 /// The output this run's first settings apply made current.
+#[derive(Default)]
 struct RunOutput {
     /// The size the title makes its targets at, once (`(0, 0)` before it).
     size: (u32, u32),
     /// Whether that is the listed size put in place of one the title does
     /// not list ([`settle_output`]): kept so at every apply.
     fell_back: bool,
+    /// The host reserved the extra plane and the scaled HUD is active.
+    scaled_ui: bool,
 }
 
 static RUN_OUTPUT: std::sync::Mutex<RunOutput> = std::sync::Mutex::new(RunOutput {
     size: (0, 0),
     fell_back: false,
+    scaled_ui: false,
 });
 
 /// The run's output size in `block` (its width and height at `at`): read at
@@ -1000,14 +1050,15 @@ unsafe fn settle_output(
 
 /// Called once with the run's output size at the first settings apply,
 /// before the title makes its back buffers ([`on_output`]).
-static ON_OUTPUT: std::sync::OnceLock<Box<dyn Fn(u32, u32) + Send + Sync>> = std::sync::OnceLock::new();
+static ON_OUTPUT: std::sync::OnceLock<Box<dyn Fn(u32, u32) -> bool + Send + Sync>> = std::sync::OnceLock::new();
 
 /// `f` is called once with the run's output size, at the title's first
 /// settings apply: the size whichever way it was chosen (the environment,
 /// or the title's own saved one), for what must be sized from it
 /// before the title makes its back buffers (`apps/larp` hooks'
-/// `backbuffer_budget`).
-pub fn on_output(f: impl Fn(u32, u32) + Send + Sync + 'static) {
+/// `backbuffer_budget`). It returns true only for an active, budgeted
+/// scaled HUD that needs a separate plane even with a saved 4K mode.
+pub fn on_output(f: impl Fn(u32, u32) -> bool + Send + Sync + 'static) {
     let _ = ON_OUTPUT.set(Box::new(f));
 }
 
@@ -1048,25 +1099,37 @@ fn listed_within(w: u32, h: u32) -> (u32, u32) {
 /// that output expects (`apps/larp` hooks' `backbuffer_budget`), also for a
 /// size the title does not list (16:10): `larp-ultrawide` reads this layer's
 /// detour of the settings apply as a fork that forces 3840x2160 here, and
-/// maps its UI from that size; at 4K it is
-/// off, as the stock budget expects (a flag the title saved from a run at
-/// another size would otherwise stay on). The size is the run's, from its
+/// maps its UI from that size. At a saved 4K it stays off unless the host
+/// confirms a scaled UI plane for the actual output (#1046).
+/// The size is the run's, from its
 /// first apply: the title makes its back buffers once.
 ///
 /// # Safety
 /// `block` must be the title's settings block, writable.
 unsafe fn ui_layout(block: *mut u8, first: bool) {
+    let mut guard = RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the caller supplies the writable settings block.
+    unsafe { ui_layout_for(block, first, &mut guard, ON_OUTPUT.get().map(Box::as_ref)) };
+}
+
+/// # Safety
+/// Same writable settings block as `ui_layout`.
+unsafe fn ui_layout_for(
+    block: *mut u8,
+    first: bool,
+    guard: &mut RunOutput,
+    on_output: Option<&(dyn Fn(u32, u32) -> bool + Send + Sync)>,
+) {
     let Some((width_at, height_at)) = SETTINGS.iter().find_map(|d| match d.target {
         Target::OutputSize { width_at, height_at } => Some((width_at, height_at)),
         _ => None,
     }) else {
         return;
     };
-    let mut guard = RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: inside the block (the table), by the caller.
     unsafe {
-        settle_output(block, (width_at, height_at), first, &mut guard, any_size);
-        let run = &guard.size;
+        settle_output(block, (width_at, height_at), first, guard, any_size);
+        let run = guard.size;
         if first {
             println!(
                 "ui layout      output {}x{}; the title's UI plane as it came: on {}, {}x{}",
@@ -1076,13 +1139,22 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
                 read(block, 0x63C, Kind::U32),
                 read(block, 0x640, Kind::U32)
             );
-            if let Some(f) = ON_OUTPUT.get() {
-                f(run.0, run.1);
+            if let Some(f) = on_output {
+                guard.scaled_ui = f(run.0, run.1);
             }
         }
-        match *run {
+        apply_ui_plane(block, guard);
+    }
+}
+
+/// # Safety
+/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn apply_ui_plane(block: *mut u8, run: &RunOutput) {
+    // SAFETY: the three video settings are inside the caller's block.
+    unsafe {
+        match run.size {
             (0, _) | (_, 0) => {}
-            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+            (3840, 2160) if !run.scaled_ui => write(block, 0x638, Kind::Bool, 0.0),
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, 3840.0);
@@ -1160,7 +1232,7 @@ pub unsafe fn asking(manager: usize) {
         };
         o.running = pick;
         if o.def.key == "frame_rate" {
-            live_frame_rate = Some((o.written(), o.title));
+            live_frame_rate = Some((o.selected_value(), o.title));
         }
         if o.def.target == Target::DrawScale {
             recalc_draw_scale = true;
@@ -1169,7 +1241,7 @@ pub unsafe fn asking(manager: usize) {
                 pick.map_or("default", |i| o.def.choices[i].text)
             ));
         } else if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            && let Some(v) = o.live_block_value()
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
@@ -1246,9 +1318,23 @@ mod tests {
         assert_eq!(rate.written(), Some(40.0));
         rate.env = None;
         rate.title = Some(40.0);
+        rate.running = parse(rate.def, "unlimited").unwrap();
+        assert_eq!(rate.selected_value(), Some(0.0));
+        assert_eq!(rate.written(), None);
+        assert_eq!(rate.live_block_value(), Some(40.0));
         rate.running = parse(rate.def, "default").unwrap();
         assert_eq!(rate.written(), None);
         assert_eq!(rate.title, Some(40.0));
+
+        let other = opts.iter_mut().find(|o| o.def.key != "frame_rate"
+            && o.def.target.in_block() && !o.def.choices.is_empty()).unwrap();
+        let picked = other.def.choices[0].value;
+        other.env = Some(("override".to_owned(), picked + 1.0));
+        other.running = Some(0);
+        assert_eq!(other.live_block_value(), Some(picked));
+        other.running = None;
+        other.title = Some(picked + 2.0);
+        assert_eq!(other.live_block_value(), other.title);
     }
 
     #[test]
@@ -1265,6 +1351,32 @@ mod tests {
         let haze = opts.iter_mut().find(|o| o.def.key == "heat_haze").unwrap();
         haze.env = None;
         assert_eq!(haze.written(), None);
+    }
+
+    #[test]
+    fn frame_warp_and_its_reach_are_live_picture_options() {
+        let picture: Vec<_> = SETTINGS
+            .iter()
+            .filter(|s| s.page == larp_game::settings::Page::Picture && !s.at_launch() && !s.ini_only())
+            .map(|s| s.key)
+            .collect();
+        assert!(picture.contains(&"frame_warp") && picture.contains(&"frame_warp_reach"));
+        let text = file::default_text();
+        assert!(text.contains("frame_warp = default\n") && text.contains("frame_warp_reach = default\n"));
+        let warp = SETTINGS.iter().find(|d| d.target == Target::FrameWarp).unwrap();
+        assert_eq!(warp.when, When::Now);
+        assert_eq!(parse(warp, "on"), Some(Some(1)));
+        let reach = SETTINGS.iter().find(|d| d.target == Target::FrameWarpReach).unwrap();
+        assert_eq!(reach.when, When::Now);
+        assert_eq!(parse(reach, "default"), Some(None));
+        assert_eq!(parse(reach, "1.9"), Some(Some(2)));
+        assert_eq!(parse(reach, "2.50"), Some(Some(3)));
+        assert_eq!(parse(reach, "2.2"), None);
+        let file = file::File::parse("[picture]\nframe_warp_reach = 3.0\n");
+        let mut opts = options(Path::new("settings.ini"), &file);
+        let opt = opts.iter_mut().find(|o| o.def.target == Target::FrameWarpReach).unwrap();
+        opt.env = None;
+        assert_eq!(opt.written(), Some(3.0));
     }
 
     #[test]
@@ -1382,6 +1494,41 @@ mod tests {
     }
 
     #[test]
+    fn a_budgeted_scaled_hud_keeps_its_plane_across_4k_settings_applies() {
+        let mut block = vec![0u8; BLOCK_SIZE];
+        let b = block.as_mut_ptr();
+        let mut run = RunOutput::default();
+        let (w, h) = SETTINGS.iter().find_map(|d| match d.target {
+            Target::OutputSize { width_at, height_at } => Some((width_at, height_at)),
+            _ => None,
+        }).unwrap();
+        // SAFETY: b points to the writable test block throughout.
+        unsafe {
+            write(b, w, Kind::U32, 3840.0);
+            write(b, h, Kind::U32, 2160.0);
+            for scaled in [false, true, false] {
+                let budget = |width, height| {
+                    assert_eq!((width, height), (3840, 2160));
+                    scaled
+                };
+                for first in [true, false] {
+                    let later = |_, _| -> bool { panic!("the UI budget must be settled only once") };
+                    write(b, 0x638, Kind::Bool, if scaled { 0.0 } else { 1.0 });
+                    ui_layout_for(b, first, &mut run, Some(if first { &budget } else { &later }));
+                    assert_eq!(read(b, 0x638, Kind::Bool), if scaled { 1.0 } else { 0.0 });
+                    if scaled {
+                        assert_eq!(read(b, 0x63C, Kind::U32), 3840.0);
+                        assert_eq!(read(b, 0x640, Kind::U32), 2160.0);
+                    }
+                }
+            }
+            run.size = (1920, 1080);
+            apply_ui_plane(b, &run);
+            assert_eq!(read(b, 0x638, Kind::Bool), 1.0);
+        }
+    }
+
+    #[test]
     fn the_output_settles_once_and_a_fallback_holds_at_later_applies() {
         let (width_at, height_at) = SETTINGS
             .iter()
@@ -1408,10 +1555,7 @@ mod tests {
 
         // 16:10 asked for, the patches declined: 2560x1440, and still at a
         // later apply that puts the environment's 2560x1600 back.
-        let mut run = RunOutput {
-            size: (0, 0),
-            fell_back: false,
-        };
+        let mut run = RunOutput::default();
         put(b, (2560, 1600));
         unsafe { settle_output(b, (width_at, height_at), true, &mut run, || false) };
         assert_eq!(
@@ -1427,10 +1571,7 @@ mod tests {
         assert_eq!((run.size, size(b)), ((2560, 1440), (2560, 1440)));
 
         // The patches in: 16:10 stays.
-        let mut run = RunOutput {
-            size: (0, 0),
-            fell_back: false,
-        };
+        let mut run = RunOutput::default();
         put(b, (2560, 1600));
         unsafe { settle_output(b, (width_at, height_at), true, &mut run, || true) };
         assert_eq!(
@@ -1439,10 +1580,7 @@ mod tests {
         );
 
         // A listed size: the patches are not asked about.
-        let mut run = RunOutput {
-            size: (0, 0),
-            fell_back: false,
-        };
+        let mut run = RunOutput::default();
         put(b, (1920, 1080));
         unsafe {
             settle_output(b, (width_at, height_at), true, &mut run, || {
@@ -1578,10 +1716,11 @@ mod tests {
         assert_eq!(def.key, "neural_rendering_scale");
         assert_eq!(def.target.layer_default(), Some("100%"));
         assert_eq!(def.choices[0].text, "100%", "left at default, the model works at full size");
-        for (text, scale) in [("100%", 1.0), ("75%", 0.75), ("50%", 0.5)] {
+        for (text, scale) in [("100%", 1.0), ("75%", 0.75), ("50%", 0.5), ("25%", 0.25)] {
             let pick = parse(def, text).unwrap().expect("one of the choices");
             assert_eq!(def.choices[pick].value, scale);
         }
         assert_eq!(parse(def, "0.75").unwrap(), Some(1), "a number names its choice too");
+        assert_eq!(parse(def, "0.25"), Some(Some(3)));
     }
 }

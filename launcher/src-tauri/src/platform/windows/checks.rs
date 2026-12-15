@@ -8,7 +8,7 @@ use crate::{
     process::command,
 };
 use anyhow::{Context, Result, bail};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 // ---------------------------------------------------------------------------
 // Small Windows readers, through the tools every Windows has (reg, tasklist).
 // ---------------------------------------------------------------------------
@@ -53,14 +53,18 @@ pub(crate) fn processes() -> Vec<String> {
         .collect()
 }
 
+fn elevated_powershell_command(script: &str) -> String {
+    let inner = super::profile::ps_single_quote(script);
+    format!(
+        "try {{ $p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop -ArgumentList '-NoProfile','-NonInteractive','-Command',{inner} }} catch {{ exit 1223 }}; if (-not $p) {{ exit 1223 }}; exit $p.ExitCode"
+    )
+}
+
 /// Runs `script` in an elevated PowerShell (one UAC prompt) and waits for it.
 /// A declined prompt (Start-Process fails, no process) exits 1223
 /// (ERROR_CANCELLED), not `exit $null`, which is 0.
 pub(crate) fn elevated_powershell(script: &str) -> Result<()> {
-    let inner = script.replace('\'', "''");
-    let outer = format!(
-        "try {{ $p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop -ArgumentList '-NoProfile','-NonInteractive','-Command','{inner}' }} catch {{ exit 1223 }}; if (-not $p) {{ exit 1223 }}; exit $p.ExitCode"
-    );
+    let outer = elevated_powershell_command(script);
     let status = command("powershell.exe")
         .args([
             "-NoProfile",
@@ -77,6 +81,58 @@ pub(crate) fn elevated_powershell(script: &str) -> Result<()> {
     }
     Ok(())
 }
+fn tier_support(
+    mesh: Option<windows::Win32::Graphics::Direct3D12::D3D12_MESH_SHADER_TIER>,
+    dxr: Option<windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_TIER>,
+) -> (Option<bool>, Option<bool>) {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    // Match larp-gpu's rt::make_ready: inline ray queries need tier 1.1.
+    (
+        mesh.map(|tier| tier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED),
+        dxr.map(|tier| tier.0 >= D3D12_RAYTRACING_TIER_1_1.0),
+    )
+}
+
+fn gpu_support(
+    adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1,
+) -> (Option<bool>, Option<bool>) {
+    use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_12_0, Direct3D12::*};
+
+    // Test the same adapter we name in PC Setup. The runner may use a
+    // different Agility SDK, so don't infer shader model support here.
+    let mut device: Option<ID3D12Device> = None;
+    let mut mesh = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+    let mut dxr = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    // SAFETY: the adapter stays live and both output buffers have the types
+    // and sizes required by their respective Direct3D calls.
+    unsafe {
+        if D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+            return (None, None);
+        }
+        let Some(device) = device else {
+            return (None, None);
+        };
+        let mesh_tier = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS7,
+                (&raw mut mesh).cast(),
+                size_of_val(&mesh) as u32,
+            )
+            .ok()
+            .map(|_| mesh.MeshShaderTier);
+        let dxr_tier = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut dxr).cast(),
+                size_of_val(&dxr) as u32,
+            )
+            .ok()
+            .map(|_| dxr.RaytracingTier);
+        tier_support(mesh_tier, dxr_tier)
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn facts() -> Facts {
     use windows::Win32::{
@@ -124,6 +180,7 @@ pub(crate) fn facts() -> Facts {
                     .trim_end_matches('\0')
                     .to_owned();
                 facts.vendor = desc.VendorId;
+                (facts.mesh_shaders, facts.dxr_1_1) = gpu_support(adapter);
                 facts.vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64;
                 if desc.VendorId == 0x10de
                     && let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID)
@@ -168,15 +225,131 @@ pub(crate) fn check_gpu(facts: &Facts) -> Check {
         return Check::new("gpu", title, Status::Info, "Could not be read.");
     }
     let vram = format!("{} · {:.0} GB VRAM", facts.gpu, facts.vram_gb);
-    match facts.vendor {
-        0x10de => Check::new("gpu", title, Status::Ok, vram),
-        0x1002 => Check::new(
-            "gpu",
-            title,
-            Status::Info,
-            format!("{vram} · AMD Radeon (Experimental)"),
-        ),
-        _ => Check::new("gpu", title, Status::Warn, vram),
+    let mut check = if facts.mesh_shaders == Some(false) {
+        let warning = "This GPU reports no mesh shaders. Parts of the world may be invisible.";
+        Check::new("gpu", title, Status::Warn, format!("{vram} · {warning}"))
+    } else {
+        match facts.vendor {
+            0x10de => Check::new("gpu", title, Status::Ok, vram),
+            0x1002 => Check::new(
+                "gpu",
+                title,
+                Status::Info,
+                format!("{vram} · AMD Radeon (Experimental)"),
+            ),
+            _ => Check::new("gpu", title, Status::Warn, vram),
+        }
+    };
+    if facts.dxr_1_1 == Some(false) {
+        check.status = Status::Warn;
+        check.detail.push_str(" · ");
+        check
+            .detail
+            .push_str("This GPU lacks DXR 1.1. Some surfaces may appear dark.");
+    }
+    check
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    #[test]
+    fn missing_mesh_shaders_warn_regardless_of_gpu_name_or_memory() {
+        for vendor in [0x1002, 0x10de, 0x8086] {
+            let mut facts = Facts {
+                gpu: "Test adapter".into(),
+                vendor,
+                vram_gb: 16.,
+                mesh_shaders: Some(false),
+                ..Facts::default()
+            };
+            let check = check_gpu(&facts);
+            assert_eq!(check.status, Status::Warn);
+            assert!(check.detail.contains("mesh shaders"));
+            assert!(check.detail.contains("Test adapter"));
+            assert!(check.fix.is_none());
+            for support in [None, Some(true)] {
+                facts.mesh_shaders = support;
+                assert!(!check_gpu(&facts).detail.contains("mesh shaders"));
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_and_dxr_tiers_are_independent_and_require_successful_queries() {
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        assert_eq!(tier_support(None, None), (None, None));
+        assert_eq!(
+            tier_support(None, Some(D3D12_RAYTRACING_TIER_NOT_SUPPORTED)),
+            (None, Some(false))
+        );
+        assert_eq!(
+            tier_support(None, Some(D3D12_RAYTRACING_TIER_1_0)),
+            (None, Some(false))
+        );
+        assert_eq!(
+            tier_support(None, Some(D3D12_RAYTRACING_TIER_1_1)),
+            (None, Some(true))
+        );
+        assert_eq!(
+            tier_support(Some(D3D12_MESH_SHADER_TIER_NOT_SUPPORTED), None),
+            (Some(false), None)
+        );
+        assert_eq!(
+            tier_support(
+                Some(D3D12_MESH_SHADER_TIER_1),
+                Some(D3D12_RAYTRACING_TIER_1_0)
+            ),
+            (Some(true), Some(false))
+        );
+    }
+
+    #[test]
+    fn only_a_known_dxr_shortfall_appends_a_warning_to_the_gpu_check() {
+        for vendor in [0x1002, 0x10de, 0x8086] {
+            for mesh_shaders in [None, Some(false), Some(true)] {
+                let mut facts = Facts {
+                    gpu: "Test adapter".into(),
+                    vendor,
+                    vram_gb: 16.,
+                    mesh_shaders,
+                    ..Facts::default()
+                };
+                let unknown = check_gpu(&facts);
+                assert!(!unknown.detail.contains("DXR"));
+                facts.dxr_1_1 = Some(true);
+                let supported = check_gpu(&facts);
+                assert_eq!(
+                    (supported.status, &supported.detail),
+                    (unknown.status, &unknown.detail)
+                );
+                facts.dxr_1_1 = Some(false);
+                let warning = check_gpu(&facts);
+                assert_eq!(warning.status, Status::Warn);
+                assert_eq!(
+                    warning.detail,
+                    format!(
+                        "{} · This GPU lacks DXR 1.1. Some surfaces may appear dark.",
+                        unknown.detail
+                    )
+                );
+                assert!(warning.fix.is_none());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter with OPTIONS7 and OPTIONS5 queries"]
+    fn reads_mesh_shader_and_dxr_tiers_from_the_pc_setup_adapter() {
+        let facts = facts();
+        eprintln!(
+            "{} mesh shader support {:?}, DXR 1.1 support {:?}",
+            facts.gpu, facts.mesh_shaders, facts.dxr_1_1
+        );
+        assert!(facts.mesh_shaders.is_some());
+        assert!(facts.dxr_1_1.is_some());
     }
 }
 
@@ -215,8 +388,8 @@ pub(crate) fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<
 pub(crate) fn nvprofile_check(code: Option<i32>) -> Check {
     let title = "NVIDIA shader cache profile";
     match code {
-        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets)."),
-        Some(2) => Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.")
+        Some(0) => Check::new("nvprofile", title, Status::Ok, "The NVIDIA driver profile setting for shader heaps is enabled for vodka.exe."),
+        Some(2) => Check::new("nvprofile", title, Status::Warn, "The NVIDIA driver profile setting for shader heaps is not enabled for vodka.exe.")
             .fix("Apply NVIDIA profile", true, false),
         _ => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
     }
@@ -447,30 +620,119 @@ pub(crate) fn check_overlays(procs: &[String]) -> Option<Check> {
     })
 }
 
-#[cfg(windows)]
 pub(crate) fn free_gb(path: &Path) -> Option<f64> {
-    let drive = path
-        .components()
-        .next()?
-        .as_os_str()
-        .to_string_lossy()
-        .into_owned();
-    let text = run(
-        "powershell.exe",
-        &[
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!("(Get-PSDrive '{}').Free", drive.trim_end_matches(':')),
-        ],
-    )?;
-    text.trim()
-        .parse::<f64>()
-        .ok()
-        .map(|b| b / (1u64 << 30) as f64)
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{Win32::Storage::FileSystem::GetDiskFreeSpaceExW, core::PCWSTR};
+
+    let dir = path.ancestors().find(|p| p.is_dir())?;
+    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    // GetDiskFreeSpaceExW requires a trailing separator for UNC shares.
+    if !wide.ends_with(&[b'\\' as u16]) && !wide.ends_with(&[b'/' as u16]) {
+        wide.push(b'\\' as u16);
+    }
+    wide.push(0);
+    let mut free_bytes = 0u64;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `free_bytes` is a valid out pointer.
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free_bytes), None, None) }.ok()?;
+    Some(free_bytes as f64 / (1u64 << 30) as f64)
+}
+
+const GIB: u64 = 1 << 30;
+
+fn free_bytes(root: &Path) -> Option<u64> {
+    use windows::{Win32::Storage::FileSystem::GetDiskFreeSpaceExW, core::HSTRING};
+    let mut available = 0;
+    // SAFETY: the terminated root and writable counter live through this call.
+    unsafe { GetDiskFreeSpaceExW(&HSTRING::from(root), Some(&mut available), None, None) }.ok()?;
+    Some(available)
+}
+
+struct CacheVolume {
+    root: PathBuf,
+    id: Option<String>,
+}
+
+// The runtime starts in the runner directory. Resolve only ordinary
+// relative paths here, never drive-relative or root-relative paths.
+fn runtime_cache_path(root: &Path, path: &Path) -> PathBuf {
+    use std::path::Component;
+    match path.components().next() {
+        Some(Component::Normal(_) | Component::CurDir | Component::ParentDir) => root.join(path),
+        _ => path.to_owned(),
+    }
+}
+
+fn local_cache_drive(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows::{Win32::Storage::FileSystem::GetDriveTypeW, core::HSTRING};
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return false;
+    };
+    let root = HSTRING::from(format!("{}:\\", char::from(letter)));
+    // SAFETY: root holds a terminated drive root throughout the call.
+    let kind = unsafe { GetDriveTypeW(&root) };
+    matches!(kind, 2 | 3 | 6) // removable, fixed or RAM disk
+}
+
+fn cache_volume(path: &Path) -> Option<CacheVolume> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows::{
+        Win32::Storage::FileSystem::{GetVolumeNameForVolumeMountPointW, GetVolumePathNameW},
+        core::HSTRING,
+    };
+
+    if !path.is_absolute()
+        || path.as_os_str().as_encoded_bytes().contains(&0)
+        || !local_cache_drive(path)
+    {
+        return None;
+    }
+    // Follow junctions and mounted folders even before the cache itself exists.
+    let path = HSTRING::from(path);
+    let mut mount = vec![0u16; (path.len() + 2).max(261)];
+    let mut name = [0u16; 50];
+    // SAFETY: both inputs are terminated and the bindings pass the output slice lengths.
+    unsafe { GetVolumePathNameW(&path, &mut mount) }.ok()?;
+    let end = mount.iter().position(|&c| c == 0)?;
+    let root = PathBuf::from(OsString::from_wide(&mount[..end]));
+    let id =
+        unsafe { GetVolumeNameForVolumeMountPointW(&HSTRING::from(root.as_path()), &mut name) }
+            .ok()
+            .and_then(|()| name.iter().position(|&c| c == 0))
+            .filter(|&n| n > 0)
+            .map(|n| String::from_utf16_lossy(&name[..n]));
+    Some(CacheVolume { root, id })
+}
+
+fn driver_cache_folder(vendor: u32) -> &'static str {
+    match vendor {
+        0x10de => r"NVIDIA\DXCache",
+        0x1002 => r"AMD\DxcCache",
+        _ => "D3DSCache",
+    }
 }
 
 pub(crate) fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
+    let cache = cache_volume(cache_dir);
+    let driver = cache
+        .as_ref()
+        .and_then(|v| v.id.as_ref())
+        .and_then(|_| std::env::var_os("LOCALAPPDATA"))
+        .and_then(|local| {
+            cache_volume(&PathBuf::from(local).join(driver_cache_folder(facts.vendor)))
+        });
+    memory_report(facts, cache.as_ref(), driver.as_ref(), free_bytes)
+}
+
+fn memory_report(
+    facts: &Facts,
+    cache: Option<&CacheVolume>,
+    driver: Option<&CacheVolume>,
+    available: impl Fn(&Path) -> Option<u64>,
+) -> Check {
     let title = "Memory and disk";
     let mut notes = Vec::new();
     let mut status = Status::Ok;
@@ -482,20 +744,118 @@ pub(crate) fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
             notes.push(format!("{:.0} GB RAM.", facts.ram_gb));
         }
     }
-    if let Some(free) = (!cache_dir.as_os_str().is_empty())
-        .then(|| free_gb(cache_dir))
-        .flatten()
+    // #1275, #1408: only add the driver warning for a known, separate volume.
+    if let (Some(cache), Some(driver)) = (cache, driver)
+        && let (Some(a), Some(b)) = (&cache.id, &driver.id)
+        && !a.eq_ignore_ascii_case(b)
+        && let Some(bytes) = available(&driver.root)
+        && bytes < 10 * GIB
     {
-        if free < 20.0 {
+        let mount = driver.root.to_string_lossy();
+        let root = mount.strip_prefix(r"\\?\").unwrap_or(&mount);
+        let location = match root.as_bytes() {
+            [letter, b':', b'\\'] if letter.is_ascii_alphabetic() => {
+                format!("{}:", letter.to_ascii_uppercase() as char)
+            }
+            _ => format!(r"%LOCALAPPDATA%\{}", driver_cache_folder(facts.vendor)),
+        };
+        let free = bytes / GIB;
+        status = Status::Warn;
+        notes.push(format!("Only {free} GB free on {location}, where your graphics driver may cache shaders. Keep at least 10 GB free."));
+    }
+    if let Some(bytes) = cache.and_then(|v| available(&v.root)) {
+        let free = bytes / GIB;
+        if bytes < 20 * GIB {
             status = Status::Warn;
             notes.push(format!(
-                "Only {free:.0} GB free on the shader cache drive: keep at least 20 GB free."
+                "Only {free} GB free on the shader cache drive: keep at least 20 GB free."
             ));
         } else {
-            notes.push(format!("{free:.0} GB free on the shader cache drive."));
+            notes.push(format!("{free} GB free on the shader cache drive."));
         }
     }
     Check::new("memory", title, status, notes.join(" "))
+}
+
+/// Best effort only. Per-process counters can include shared allocations,
+/// so never subtract their sum from the adapter budget.
+fn check_gpu_apps() -> Check {
+    let detail = gpu_app_snapshot().unwrap_or_else(|| "GPU process counters unavailable or timed out.".to_owned());
+    Check::new("gpuapps", "Dedicated GPU memory by app", Status::Info, detail)
+}
+
+fn gpu_app_detail(text: &str) -> String {
+    let apps = text.lines().map(str::trim).filter(|s| !s.is_empty()).take(3).collect::<Vec<_>>();
+    if apps.is_empty() {
+        return "No matching apps found among the sampled processes (128 MiB minimum).".to_owned();
+    }
+    format!("Your session across all GPUs (snapshot). Redact app names before sharing this report: {}.", apps.join(", "))
+}
+
+#[test]
+fn gpu_app_report_distinguishes_empty_samples_and_warns_before_sharing_names() {
+    assert!(gpu_app_detail(" \r\n").contains("No matching apps"));
+    let detail = gpu_app_detail("a.exe (250 MiB)\r\n\nb.exe (150 MiB)\r\n");
+    assert!(detail.contains("Redact app names"));
+    assert!(detail.ends_with("a.exe (250 MiB), b.exe (150 MiB)."));
+}
+
+fn gpu_app_snapshot() -> Option<String> {
+    use std::{process::Stdio, time::{Duration, Instant}};
+
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$owner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$usage = @{}
+Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory -OperationTimeoutSec 2 |
+    ForEach-Object {
+        if ($_.Name -match '^pid_(\d+)_') {
+            $id = [int]$Matches[1]
+            $usage[$id] = [uint64]$usage[$id] + [uint64]$_.DedicatedUsage
+        }
+    }
+$session = (Get-Process -Id $PID).SessionId
+$shown = 0
+foreach ($item in ($usage.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 10)) {
+    if ($item.Value -lt 128MB -or $shown -ge 3) { break }
+    if ($item.Key -in 0,4,$PID,$launcher) { continue }
+    try {
+        $app = Get-CimInstance Win32_Process -Filter "ProcessId=$($item.Key) AND SessionId=$session" -OperationTimeoutSec 1
+        if (!$app) { continue }
+        $sid = Invoke-CimMethod -InputObject $app -MethodName GetOwnerSid -OperationTimeoutSec 1
+        if ($sid.Sid -ne $owner) { continue }
+        '{0} ({1} MiB)' -f $app.Name, [math]::Floor($item.Value / 1MB)
+        $shown++
+    } catch { continue }
+}
+"#;
+    let query = format!("$launcher = {}
+{script}", std::process::id());
+    let mut child = command("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &query])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return None,
+            Ok(None) if start.elapsed() < Duration::from_secs(3) => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let output = child.wait_with_output().ok()?;
+    let text = std::str::from_utf8(&output.stdout).ok()?.trim();
+    Some(gpu_app_detail(text))
 }
 
 /// Every check, for the launcher's config and the settings it read.
@@ -503,6 +863,7 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
     let facts = facts();
     let procs = processes();
     let mut checks = vec![check_gpu(&facts)];
+    checks.push(check_gpu_apps());
     checks.extend(check_driver(&facts));
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_pagefile(&facts));
@@ -519,7 +880,10 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
     checks.push(check_shader_replace(config, root));
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
-    checks.push(check_memory(&facts, &config.paths.cache_dir));
+    checks.push(check_memory(
+        &facts,
+        &runtime_cache_path(root, &config.paths.cache_dir),
+    ));
     checks
 }
 
@@ -543,15 +907,20 @@ pub(crate) fn setup_fix<'a>(id: &str, exe: &'a Path) -> Result<SetupFix<'a>> {
     }
 }
 
+fn pagefile_fix_script(sys_drive: &str) -> String {
+    let drive = extract_drive(sys_drive).unwrap_or_else(|| "C:".into());
+    format!(
+        "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value '{drive}\\pagefile.sys 0 0'"
+    )
+}
+
 /// Applies the system fix of check `id` (the preset is the frontend's).
 pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
     let _installation = crate::instance::lock_setup(id, root, config)?;
     match setup_fix(id, &config.paths.larp_exe)? {
         SetupFix::Pagefile => {
-            let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
-            elevated_powershell(&format!(
-                "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value '{drive}\\pagefile.sys 0 0'"
-            ))?;
+            let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+            elevated_powershell(&pagefile_fix_script(&sys_drive))?;
             Ok("Pagefile set to System Managed. Restart Windows to apply it.".into())
         }
         SetupFix::Hags => {
@@ -580,5 +949,183 @@ pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             Ok("vodka.exe now runs on the High performance GPU.".into())
         }
         SetupFix::Shaders => crate::pcsetup::shaders::clean_shaders(config, root),
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn volume(root: &str, id: &str) -> CacheVolume {
+        CacheVolume {
+            root: root.into(),
+            id: Some(id.into()),
+        }
+    }
+
+    #[test]
+    fn separate_driver_cache_warns_below_ten_gb_without_a_fix_or_block() {
+        let facts = Facts {
+            ram_gb: 32.0,
+            ..Default::default()
+        };
+        let cache = volume(r"D:\", "project");
+        let driver = volume(r"\\?\c:\", "driver");
+        let report = |driver_bytes, cache_bytes| {
+            memory_report(&facts, Some(&cache), Some(&driver), |root| {
+                if root == driver.root {
+                    driver_bytes
+                } else {
+                    cache_bytes
+                }
+            })
+        };
+        let low = report(Some(10 * GIB - 1), Some(20 * GIB));
+        assert_eq!(low.status, Status::Warn);
+        assert_eq!(low.id, "memory");
+        assert_eq!(low.fix, None);
+        assert!(!low.admin && !low.reboot);
+        assert_eq!(
+            low.detail,
+            "32 GB RAM. Only 9 GB free on C:, where your graphics driver may cache shaders. Keep at least 10 GB free. 20 GB free on the shader cache drive."
+        );
+        for bytes in [Some(10 * GIB), Some(30 * GIB), None] {
+            let enough = report(bytes, Some(20 * GIB));
+            assert_eq!(enough.status, Status::Ok);
+            assert_eq!(
+                enough.detail,
+                "32 GB RAM. 20 GB free on the shader cache drive."
+            );
+        }
+        let both = report(Some(0), Some(20 * GIB - 1));
+        assert!(both.detail.contains("Only 0 GB free on C:"));
+        assert!(
+            both.detail
+                .ends_with("Only 19 GB free on the shader cache drive: keep at least 20 GB free.")
+        );
+        assert_eq!(report(Some(4 * GIB), None).status, Status::Warn);
+    }
+
+    #[test]
+    fn shared_or_unknown_cache_volumes_never_trigger_a_second_free_space_query() {
+        let cache = volume(r"D:\", "VolumeA");
+        let alias = volume(r"C:\mount\", "volumea");
+        let unknown = CacheVolume {
+            root: r"C:\".into(),
+            id: None,
+        };
+        let facts = Facts::default();
+        for driver in [Some(&alias), Some(&unknown), None] {
+            let low = memory_report(&facts, Some(&cache), driver, |root| {
+                assert_eq!(root, cache.root);
+                Some(4 * GIB)
+            });
+            assert_eq!(low.status, Status::Warn);
+            assert_eq!(
+                low.detail,
+                "Only 4 GB free on the shader cache drive: keep at least 20 GB free."
+            );
+        }
+        assert!(
+            memory_report(&facts, None, Some(&alias), |_| unreachable!())
+                .detail
+                .is_empty()
+        );
+        let low = memory_report(&facts, Some(&unknown), Some(&alias), |root| {
+            assert_eq!(root, unknown.root);
+            None
+        });
+        assert_eq!(low.status, Status::Ok);
+        assert!(low.detail.is_empty());
+    }
+
+    #[test]
+    fn driver_cache_on_a_mounted_volume_does_not_name_the_host_drive_or_user_path() {
+        let cache = volume(r"C:\", "system");
+        let driver = volume(r"C:\private\mount\", "other");
+        for (vendor, folder) in [
+            (0x10de, r"NVIDIA\DXCache"),
+            (0x1002, r"AMD\DxcCache"),
+            (0, "D3DSCache"),
+        ] {
+            let facts = Facts {
+                vendor,
+                ..Default::default()
+            };
+            let check = memory_report(&facts, Some(&cache), Some(&driver), |_| Some(GIB));
+            assert!(check.detail.contains(&format!(r"%LOCALAPPDATA%\{folder}")));
+            assert!(!check.detail.contains("C:") && !check.detail.contains("private"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_cache_uses_the_child_working_directory_and_skips_network_paths() {
+        let root = Path::new(r"D:\runner");
+        assert_eq!(
+            runtime_cache_path(root, Path::new("cache")),
+            root.join("cache")
+        );
+        for name in [
+            "",
+            r"C:relative",
+            r"\relative",
+            r"C:\cache",
+            r"\\server\share\cache",
+        ] {
+            assert_eq!(runtime_cache_path(root, Path::new(name)), Path::new(name));
+        }
+        assert!(!local_cache_drive(Path::new(r"\\server\share\cache")));
+        assert!(!local_cache_drive(Path::new(r"\\?\UNC\server\share\cache")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cache_volume_uses_the_existing_parent_before_preparation() {
+        assert!(cache_volume(Path::new("")).is_none());
+        assert!(cache_volume(Path::new(r"C:relative")).is_none());
+        assert!(cache_volume(Path::new(r"\relative")).is_none());
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("not-created").join("shaders");
+        let parent = cache_volume(temp.path()).unwrap();
+        let volume = cache_volume(&missing).unwrap();
+        assert_eq!(volume.id, parent.id);
+        assert_eq!(volume.root, parent.root);
+        assert!(free_bytes(&volume.root).is_some());
+        assert!(!missing.exists());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_gb_handles_verbatim_paths_missing_leaf_dirs_and_rejects_shell_metachars() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested_missing = dir.path().join("uncreated").join("cache");
+        assert!(free_gb(&nested_missing).is_some_and(|gb| gb >= 0.0));
+
+        let verbatim = dir.path().canonicalize().unwrap();
+        assert!(verbatim.to_string_lossy().starts_with(r"\\?\"));
+        assert!(free_gb(&verbatim).is_some_and(|gb| gb >= 0.0));
+
+        // Crafted relative path containing quotes/PowerShell syntax must never execute anything.
+        assert_eq!(free_gb(Path::new("C'); Start-Process calc; #")), None);
+        assert_eq!(free_gb(Path::new("")), None);
+    }
+
+    #[test]
+    fn pagefile_fix_script_sanitizes_system_drive_and_elevated_quotes_unicode() {
+        let clean = pagefile_fix_script(r"d:\");
+        assert!(clean.contains(r"-Value 'D:\pagefile.sys 0 0'"), "{clean}");
+
+        let tainted = pagefile_fix_script("'; calc.exe; #");
+        assert!(tainted.contains(r"-Value 'C:\pagefile.sys 0 0'"), "{tainted}");
+        assert!(!tainted.contains("calc.exe"), "{tainted}");
+
+        let outer = elevated_powershell_command("Write-Host 'a' \u{2019}b");
+        assert!(outer.contains("''a''"), "{outer}");
+        assert!(outer.contains("\u{2019}\u{2019}b"), "{outer}");
     }
 }

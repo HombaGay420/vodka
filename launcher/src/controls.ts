@@ -218,6 +218,19 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'anisotropy',
+    label: 'Minimum anisotropic filtering',
+    description: 'May sharpen tiled textures with mipmaps at shallow viewing angles and increase GPU time. Higher game settings stay in effect. Default keeps LARP_ANISOTROPY.',
+    control: 'select',
+    choices: [['default', 'Default'], ['2', '2×'], ['4', '4×'], ['8', '8×'], ['16', '16×']],
+  },
+  {
+    key: 'rainFix',
+    label: 'Rain Fix (Experimental)',
+    description: 'Restores missing rain in free roam on build 1.0.2.1. Missions and cutscenes keep their own weather.',
+    control: 'toggle',
+  },
+  {
     key: 'asyncCompute',
     label: 'Async Compute Queue',
     description: 'Can improve smoothness. Turn off if your graphics driver crashes.',
@@ -229,6 +242,15 @@ export const launchFields: LaunchFieldMeta[] = [
     description: 'Full prepares the most before play. Balanced uses your play history. Fast saves time but may cause more stutter in new areas.',
     control: 'select',
     choices: [['full', 'Full'], ['balanced', 'Balanced'], ['fast', 'Fast']],
+  },
+  {
+    key: 'shaderWorkers',
+    label: 'Shader and pipeline threads',
+    description: 'Limit CPU threads for shader preparation and game startup to 1–8. Leave blank for Auto. Low memory may reduce the count.',
+    control: 'integer',
+    min: 1,
+    max: 8,
+    placeholder: 'Auto',
   },
   {
     key: 'gpuCrashDiagnostics',
@@ -245,9 +267,9 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'subrenderWorkers',
     label: 'Rendering threads',
-    description: 'CPU threads used for rendering. Choose 5 to 8.',
+    description: 'Choose Auto to match your CPU or select 5 to 8 rendering threads.',
     control: 'select',
-    choices: pairChoices('5', '6', '7', '8'),
+    choices: [['0', 'Auto'], ...pairChoices('5', '6', '7', '8')],
   },
   {
     key: 'dlssPreset',
@@ -272,11 +294,17 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
+    key: 'autoMipBias',
+    label: 'Automatic mip bias (auto-soft)',
+    description: 'Uses the upscaling ratio in place of the saved launcher value. Adds to the game’s mip bias and may increase shimmer.',
+    control: 'toggle',
+  },
+  {
     key: 'mipBias',
     label: 'Texture Mip Bias',
     description: 'Lower values sharpen textures but may cause shimmer.',
     control: 'decimal',
-    placeholder: 'Auto',
+    placeholder: 'Default',
   },
   {
     key: 'streamBudget',
@@ -440,9 +468,9 @@ export const keybindGroups: KeybindGroupMeta[] = [
     title: 'Menus & D-Pad',
     actions: [
       { key: 'Menu', label: 'Pause Menu', pad: 'Menu', description: '' },
-      { key: 'View', label: 'Change Camera', pad: 'View', description: '' },
+      { key: 'View', label: 'Map / View', pad: 'View', description: 'Sends the View button to open the map. For Quick Navigation, hold D-Pad Down and press Space to cycle cameras. Press F7 for first-person view.' },
       { key: 'DpadUp', label: 'D-Pad Up / Phone', pad: 'D-Up', description: 'Opens phone / navigates up.' },
-      { key: 'DpadDown', label: 'D-Pad Down', pad: 'D-Down', description: 'Character wheel / radar zoom.' },
+      { key: 'DpadDown', label: 'D-Pad Down', pad: 'D-Down', description: 'Hold for Quick Navigation. Press Space while holding to cycle cameras.' },
       { key: 'DpadLeft', label: 'D-Pad Left', pad: 'D-Left', description: 'Left contextual action / radio.' },
       { key: 'DpadRight', label: 'Interact / D-Pad Right', pad: 'D-Right', description: 'Context interact, partner menu, and headlights fallback (E or Right).' },
     ],
@@ -470,6 +498,7 @@ export const graphicsTabFields: string[] = [
   'allowTearing',
   'vsync',
   'frame_rate',
+  'anisotropy',
   'gamma',
   'perfOverlay',
   'panel_scale',
@@ -506,10 +535,12 @@ export const upscalingTabFields: string[] = [
   'frame_generator',
   'useMfgUnlocker',
   'reflex',
+  'frame_warp',
+  'frame_warp_reach',
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix']
+export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix', 'rainFix', 'rain_fix']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
@@ -519,9 +550,11 @@ export const advancedEngineFields: string[] = [
   'upscaler_sharpener',
   'asyncCompute',
   'prepareMode',
+  'shaderWorkers',
   'lazyPipelines',
   'gpuCrashDiagnostics',
   'subrenderWorkers',
+  'autoMipBias',
   'mipBias',
   'streamBudget',
   'cardBudget',
@@ -538,20 +571,23 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
+  rain_fix: 'Auto follows the launcher toggle. On or Off overrides it and is saved by F10.',
   display_mode: 'Press Alt+Enter to switch between windowed and borderless.',
   hdr: 'Turn on HDR in your display settings first.',
   resolution: '',
-  frame_rate: '',
+  frame_rate: 'Caps rendered FPS before frame generation.',
   upscaler: '',
   upscaler_mode: '',
   ray_reconstruction: 'Uses DLSS to reduce noise in reflections and lighting.',
   neural_rendering: 'Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. Reduces FPS and uses more VRAM.',
-  neural_rendering_scale: 'Lower values cost less FPS but keep less fine detail.',
+  neural_rendering_scale: 'At 25%, the model processes fewer pixels, but lighting and fine detail may look softer. Display resolution stays the same.',
   upscaler_sharpening: '',
   upscaler_sharpener: 'RCAS reduces halos. CAS brings out fine detail.',
   frame_generation: 'Adds extra frames for smoother motion.',
   frame_generator: 'DLSS needs an RTX card. FSR works on most GPUs.',
   reflex: 'Reduces the delay between input and what you see.',
+  frame_warp: 'Experimental. Adjusts the camera just before display without moving the HUD. Requires an NVIDIA RTX GPU, nvngx_latewarp.dll (install via Get Runtimes under System) and an active upscaler. Works without Frame Generation or with DLSS Frame Generation. FSR and XeSS Frame Generation are unsupported. Off by default.',
+  frame_warp_reach: 'Limits how far Frame Warp can rotate each frame. The default of 1.9° matches the NGX single-pass gather kernel. Higher values may cause artifacts at the edges of the screen.',
   texture_detail: 'Lower this if you run out of video memory.',
   motion_blur: '',
   depth_of_field: 'Blurs objects outside the focus area.',
@@ -579,13 +615,14 @@ export interface SegmentedOption {
   title?: string
 }
 
-// These two settings already present "default" and "off" as one position.
+// These settings present "default" and "off" as one position.
 // Keep their distinct write values. Other off/on definitions also expose Auto.
 export const titleSwitchOff: Partial<Record<string, string>> = {
   hdr: 'default',
   first_person: 'off',
   ray_reconstruction: 'off',
   neural_rendering: 'off',
+  frame_warp: 'off',
 }
 
 export const automaticSwitchOptions: SegmentedOption[] = [
@@ -605,6 +642,7 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '30', label: '30' },
     { value: '40', label: '40' },
     { value: '60', label: '60' },
+    { value: 'unlimited', label: 'Unlimited' },
   ],
   upscaler: [
     { value: 'default', label: 'Auto' },
@@ -617,6 +655,7 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'default', label: '100%', matches: ['default', '100%'] },
     { value: '75%', label: '75%' },
     { value: '50%', label: '50%' },
+    { value: '25%', label: '25%' },
   ],
   upscaler_sharpener: [
     { value: 'default', label: 'RCAS', matches: ['default', 'rcas'] },
@@ -685,6 +724,7 @@ export const runtimeHighlights: Record<string, string> = {
   sdl: 'Window & Input',
   dlss: 'RTX Upscaling',
   'dlss-rr': 'RTX Ray Reconstruction',
+  'dlss-latewarp': 'RTX Reflex 2 Frame Warp',
   'dlss-int8': 'RTX 20/30 INT8 Acceleration',
   fsr: 'Universal FSR',
   xess: 'Intel XeSS SR + FG',
@@ -742,19 +782,30 @@ export function allowsNative(profile: string, resolution: string, upscaler: stri
     && seriesSNative.has(outputSize(profile, resolution))
 }
 
+export function lowVramDlaa(vramBytes: number | null | undefined, nvidia: boolean, upscaler: string, mode: string): boolean {
+  return vramBytes != null && vramBytes > 0 && vramBytes <= 8 * 2 ** 30
+    && nvidia && (upscaler === 'dlss' || upscaler === 'default') && mode === 'native'
+}
+
 const renderScales = new Map([
   ['default', 0.5], ['native', 1], ['ultra quality', 0.77], ['quality', 2 / 3],
   ['balanced', 0.58], ['performance', 0.5], ['ultra performance', 1 / 3],
 ])
 
+// These are the game's fixed modes (larp_game::settings::TITLE_SIZES).
+// With Ultrawide enabled they defer to the monitor or uw-options.ini.
+// Other explicit sizes use the requested output even with Ultrawide on.
+const titleSizes = new Set(['1280x720', '1664x936', '1920x1080', '2560x1440', '3840x2160'])
+
 // Preview the requested size. F9 reports the actual dispatch after any backend fallback.
-export function renderDimensions(profile: string, resolution: string, mode: string, upscaler: string, nvidia: boolean): string {
+export function renderDimensions(profile: string, resolution: string, mode: string, upscaler: string, nvidia: boolean, ultrawide = false): string {
   const output = outputSize(profile, resolution)
+  if (ultrawide && titleSizes.has(output)) return ''
   const backend = upscaler === 'default' ? (nvidia ? 'dlss' : 'fsr') : upscaler
   const effective = mode === 'native' && !allowsNative(profile, resolution, upscaler, nvidia) ? 'quality' : mode
   const scale = renderScales.get(effective)
   if (!scale || !/^\d+x\d+$/.test(output) || !['dlss', 'fsr', 'xess'].includes(backend)) return ''
-  const unit = backend === 'dlss' && scale === 1 ? 1 : 16
+  const unit = (backend === 'dlss' || backend === 'fsr') && scale === 1 ? 1 : 16
   return output.split('x').map(Number).map(side =>
     Math.max(1, Math.min(Math.floor(side / unit), Math.round(side * Math.fround(scale) / unit))) * unit
   ).join('×')

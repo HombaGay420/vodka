@@ -158,6 +158,7 @@ pub(super) fn removal_reason(header: &str) -> Option<&'static str> {
     match code {
         "887A0006)" => Some("DXGI_ERROR_DEVICE_HUNG (0x887A0006)"),
         "887A0007)" => Some("DXGI_ERROR_DEVICE_RESET (0x887A0007)"),
+        "887A0020)" => Some("DXGI_ERROR_DRIVER_INTERNAL_ERROR (0x887A0020)"),
         _ => None,
     }
 }
@@ -237,7 +238,22 @@ pub(super) fn diagnose_run(
     let game_offset = site.and_then(|(name, offset)| {
         (name.starts_with("larp-image-") && name.ends_with(".dll")).then_some(offset)
     });
+    if let (0xC000_0005, Some(("d3d12core.dll", offset))) = (hex, site) {
+        let details = if crate::platform::WRAPPED {
+            "Include the runner and vkd3d-proton versions."
+        } else {
+            "Include the D3D12 runtime and graphics driver versions."
+        };
+        return format!(
+            "{} stopped on an access violation in d3d12core.dll+0x{offset:x} (0xC0000005). Share launcher.log and crashes.log. {details}",
+            kind.label()
+        );
+    }
     match hex {
+        0xC000_0374 => format!(
+            "{} stopped after heap corruption was detected (0xC0000374). Include launcher.log and the matching crash record if available. The exit code alone does not identify which component corrupted memory.",
+            kind.label()
+        ),
         0xC000_001D => {
             let location = site
                 .map(|(name, offset)| format!(" at {name}+0x{offset:x}"))
@@ -260,6 +276,8 @@ pub(super) fn diagnose_run(
         0xC000_0005 => {
             if matches!(game_offset, Some(0x2215c35 | 0x23cf683)) {
                 "30-Second Hang Watchdog (0xC0000005): A game frame or shader/pipeline compile stalled for over 30s. Click Play again — compiled shaders are already saved. If it happens mid-game, close heavy background apps and check crashes.log.".into()
+            } else if module == "amd_fidelityfx_framegeneration_dx12.dll" {
+                "Access violation in FidelityFX Frame Generation (0xC0000005). Check launcher.log for an earlier GPU device error. If frame generation is enabled, retry with it off. If already off, share the matching crash record and GPU crash details.".into()
             } else if module == "amdxc64.dll" {
                 "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.".into()
             } else if matches!(module, "nvwgf2umx.dll" | "sl.interposer.dll") || module.contains("mfgunlocker") {
@@ -391,4 +409,35 @@ fn guest_code(tail: &str) -> Option<i32> {
     (token.len() == 8)
         .then(|| u32::from_str_radix(token, 16).ok().map(|c| c as i32))
         .flatten()
+}
+
+#[cfg(test)]
+mod fidelityfx_tests {
+    use super::*;
+
+    #[test]
+    fn identify_frame_generation_by_fault_site_only() {
+        let code = Some(0xC000_0005u32 as i32);
+        let fault = "larp: unhandled exception 0xc0000005 at amd_fidelityfx_framegeneration_dx12.dll+0x29ae (read 0x0)";
+        let message = diagnose_run(Kind::Play, code, None, fault);
+        assert!(message.contains("FidelityFX Frame Generation"));
+        assert!(!message.contains("MFG-Unlocker"));
+        let stack = "larp: unhandled exception 0xc0000005 at other.dll+0x10\n#1 amd_fidelityfx_framegeneration_dx12.dll+0x29ae";
+        assert!(!diagnose_run(Kind::Play, code, None, stack).contains("FidelityFX"));
+    }
+}
+
+#[test]
+fn startup_faults_distinguish_heap_corruption_and_d3d12core_from_stack_frames() {
+    let tail = "larp: unhandled exception 0xc0000005 at D3D12Core.dll+0x1d36be (read 0x8)";
+    for kind in [Kind::Play, Kind::Shaders] {
+        let heap = diagnose_run(kind, Some(-1073740940), None, "");
+        assert!(heap.contains("heap corruption") && heap.contains(kind.label()));
+        let code = Some(0xc0000005u32 as i32);
+        let fault = diagnose_run(kind, code, None, tail);
+        assert!(fault.contains("d3d12core.dll+0x1d36be"));
+        assert!(!fault.contains("MFG-Unlocker"));
+        let stack = diagnose_run(kind, code, None, "#0 d3d12core.dll+0x1d36be");
+        assert!(!stack.contains("d3d12core.dll"));
+    }
 }
