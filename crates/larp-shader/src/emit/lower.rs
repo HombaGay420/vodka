@@ -3081,6 +3081,23 @@ fn amd_switch(name: &str) -> bool {
     }
 }
 
+/// `LARP_AMD_HEAP_LOAD_GUARD` (default on): on an AMD host, every read-only raw load through
+/// a t255 heap descriptor is branched on `stride != 0 && stride != SLOT_STRIDE_CBV`, so an
+/// image or constant descriptor is never read as a buffer (larp-amd #209, `0x887A0006`
+/// hangs). `0`/`off`/`false` drops the branch to A/B its cost on RDNA 2 (#2073), at the risk
+/// of those hangs coming back.
+pub fn heap_load_guard_enabled() -> bool {
+    host_is_amd() && heap_load_guard_switch(std::env::var("LARP_AMD_HEAP_LOAD_GUARD").ok().as_deref())
+}
+
+/// Whether the value of `LARP_AMD_HEAP_LOAD_GUARD` leaves the guard on.
+fn heap_load_guard_switch(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
 /// `LARP_PLAIN_INTS`: bit fields, 24-bit multiply-adds and high products as shifts, masks and
 /// 64-bit multiplies (as larp writes them), not as `Ubfe`, `Ibfe`, `UMad`, `IMad`, `UMul`
 /// and `IMul`: with those, `amdxc64` crashed compiling the ray tracing resolve programs
@@ -17190,7 +17207,7 @@ impl<'a> Lower<'a> {
         // Known resources, typed views, stores and atomics keep their paths.
         let load_guard = if raw_handle && !uav && used.is_none()
             && let Some(stride) = heap_stride
-            && host_is_amd()
+            && heap_load_guard_enabled()
         {
             Some(raw_heap_load_guard(&mut self.s, self.cur, stride, guard))
         } else {

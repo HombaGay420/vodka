@@ -365,3 +365,21 @@ fn array_lod_reads_only_spatial_vgprs() {
         }
     }
 }
+
+#[test]
+fn heap_load_guard_switch_defaults_on_and_turns_off_with_zero() {
+    for (value, on) in [
+        (None, true),
+        (Some(""), true),
+        (Some("1"), true),
+        (Some("on"), true),
+        (Some("0"), false),
+        (Some(" 0 "), false),
+        (Some("off"), false),
+        (Some("OFF"), false),
+        (Some("false"), false),
+        (Some("no"), false),
+    ] {
+        assert_eq!(super::heap_load_guard_switch(value), on, "value={value:?}");
+    }
+}
