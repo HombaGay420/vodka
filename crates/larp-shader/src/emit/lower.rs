@@ -3090,6 +3090,14 @@ pub fn heap_load_guard_enabled() -> bool {
     host_is_amd() && heap_load_guard_switch(std::env::var("LARP_AMD_HEAP_LOAD_GUARD").ok().as_deref())
 }
 
+/// Whether a load reached through the view heap gets the raw heap-load guard: a raw,
+/// read-only access to a resource the program does not already know, on a host where
+/// [`heap_load_guard_enabled`] holds. Known resources, typed views, stores and atomics keep
+/// their paths. The lowering takes this decision as is.
+fn guards_heap_load(raw_handle: bool, uav: bool, known: bool, guard_enabled: impl FnOnce() -> bool) -> bool {
+    raw_handle && !uav && !known && guard_enabled()
+}
+
 /// Whether the value of `LARP_AMD_HEAP_LOAD_GUARD` leaves the guard on.
 fn heap_load_guard_switch(value: Option<&str>) -> bool {
     !matches!(
@@ -17205,9 +17213,8 @@ impl<'a> Lower<'a> {
         // Guard the descriptor access itself, including a straddling
         // 16-bit read. A select after the load would still issue the read.
         // Known resources, typed views, stores and atomics keep their paths.
-        let load_guard = if raw_handle && !uav && used.is_none()
-            && let Some(stride) = heap_stride
-            && heap_load_guard_enabled()
+        let load_guard = if let Some(stride) = heap_stride
+            && guards_heap_load(raw_handle, uav, used.is_some(), heap_load_guard_enabled)
         {
             Some(raw_heap_load_guard(&mut self.s, self.cur, stride, guard))
         } else {
