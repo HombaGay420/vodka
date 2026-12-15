@@ -3,8 +3,7 @@ use super::*;
 #[derive(Debug, Default)]
 pub struct ShaderPackAudit {
     pub vodka_files: usize,
-    release_files: usize,
-    binding_files: usize,
+    missing: std::collections::BTreeSet<&'static str>,
     /// Shader files and pack markers that are not VODKA's (see [`release_shader_name`]).
     pub foreign_files: Vec<PathBuf>,
     pub foreign_dxil: usize,
@@ -71,6 +70,7 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
         audit.vodka_files = files.len();
         return audit;
     }
+    audit.missing.extend(RELEASE_SHADERS.iter().copied());
     for path in files {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -78,10 +78,7 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
         let lower = name.to_ascii_lowercase();
         if SHIPPED_SHADERS.binary_search(&lower.as_str()).is_ok() {
             audit.vodka_files += 1;
-            if RELEASE_SHADERS.binary_search(&name).is_ok() {
-                audit.release_files += 1;
-                audit.binding_files += usize::from(is_binding_metadata(name));
-            }
+            audit.missing.remove(name);
         } else if lower == ".shader-pack-version" || release_shader_name(&lower) {
             if lower == ".shader-pack-version" {
                 audit.has_victory_marker = true;
@@ -152,17 +149,20 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
     }
     if config.paths.shader_replace.as_os_str().is_empty()
         && !audit.is_source_tree
-        && audit.release_files < RELEASE_SHADERS.len()
+        && !audit.missing.is_empty()
     {
-        let missing = RELEASE_SHADERS.len() - audit.release_files;
-        let metadata = RELEASE_SHADERS.iter().filter(|name| is_binding_metadata(name)).count();
-        if metadata == audit.binding_files + missing {
+        let missing = audit.missing.len();
+        // Only binding sidecars missing: the shaders are there, but Prepare Shaders cannot
+        // recreate the metadata the promoted replacements need.
+        let metadata_only = audit.missing.iter().all(|name| is_binding_metadata(name));
+        let names = audit.missing.into_iter().collect::<Vec<_>>().join(", ");
+        if metadata_only {
             return Check::new(
                 "shaders",
                 title,
                 Status::Warn,
                 format!(
-                    "Incomplete shader binding metadata ({missing} missing). Extract shader-replace from the matching release archive. Prepare Shaders cannot recreate these files."
+                    "Incomplete shader binding metadata ({missing} missing). Extract shader-replace from the matching release archive. Prepare Shaders cannot recreate these files. Missing files: {names}"
                 ),
             );
         }
@@ -171,7 +171,7 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             title,
             Status::Warn,
             format!(
-                "Incomplete bundled shader pack ({missing} missing). Restore shader-replace from the matching VODKA release."
+                "Incomplete bundled shader pack ({missing} missing). Restore shader-replace from the matching VODKA release. Missing files: {names}"
             ),
         );
     }
@@ -232,9 +232,34 @@ mod tests {
             let check = check_shader_replace(&config, temp.path());
             assert_eq!(check.status, Status::Warn);
             assert!(check.detail.contains("1 missing") && check.fix.is_none());
-            assert!(check.detail.contains("binding metadata"));
+            assert!(check.detail.contains(name.as_str()));
+            assert!(check.detail.contains("binding metadata"), "{}", check.detail);
             fs::write(dir.join(name), b"fixture").unwrap();
         }
+    }
+
+    #[test]
+    fn bundled_warning_lists_only_files_still_missing_after_sidecar_repair() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("shader-replace");
+        fs::create_dir(&dir).unwrap();
+        let mut config = Config::default();
+        config.paths.shader_replace.clear();
+        let stem = "2dc364df5d3278b8.compute.";
+        fs::write(dir.join(format!("{stem}dxil")), b"fixture").unwrap();
+
+        let check = crate::pcsetup::check_shader_replace(&config, temp.path());
+        assert_eq!(check.status, Status::Warn);
+        assert!(check.fix.is_none());
+        let missing: Vec<_> = RELEASE_SHADERS
+            .iter()
+            .copied()
+            .filter(|name| !dir.join(name).is_file())
+            .collect();
+        assert!(!missing.iter().any(|name| name.starts_with(stem)));
+        assert!(check.detail.ends_with(&format!("Missing files: {}", missing.join(", "))));
+        // Shaders are missing too, so this is not reported as metadata only.
+        assert!(!check.detail.contains("binding metadata"), "{}", check.detail);
     }
 
     #[test]
@@ -267,6 +292,7 @@ mod tests {
         let check = check_shader_replace(&config, temp.path());
         assert_eq!(check.status, Status::Warn);
         assert!(check.detail.contains("1 missing"));
+        assert!(check.detail.contains(RELEASE_SHADERS[0]));
         assert!(check.fix.is_none());
 
         fs::write(
@@ -277,6 +303,7 @@ mod tests {
         let check = check_shader_replace(&config, temp.path());
         assert_eq!(check.status, Status::Warn);
         assert!(check.detail.contains("1 missing"));
+        assert!(check.detail.contains(RELEASE_SHADERS[0]));
         assert!(check.fix.is_none());
     }
 
