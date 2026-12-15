@@ -3483,6 +3483,39 @@ fn say_drained() {
 mod tests {
     use super::*;
 
+    /// The large-queue 30 s warning must carry the driver snapshot (#2774).
+    #[test]
+    fn large_queue_stall_warning_names_the_driver_calls() {
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        #[derive(Clone, Default)]
+        struct Fields(Arc<Mutex<Vec<(String, String)>>>);
+        impl Visit for Fields {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.lock().unwrap().push((field.name().into(), format!("{value:?}")));
+            }
+        }
+        impl Subscriber for Fields {
+            fn enabled(&self, _: &Metadata<'_>) -> bool { true }
+            fn new_span(&self, _: &Attributes<'_>) -> Id { Id::from_u64(1) }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &Event<'_>) { event.record(&mut self.clone()) }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let fields = Fields::default();
+        let reported = tracing::subscriber::with_default(fields.clone(), || report_stall(5, 1));
+        assert!(reported);
+        let fields = fields.0.lock().unwrap();
+        let driver = fields.iter().find(|(name, _)| name == "driver");
+        assert!(driver.is_some_and(|(_, v)| v.starts_with("pipeline")), "{fields:?}");
+    }
+
     #[cfg(feature = "diagnostics")]
     #[test]
     fn drop_evidence_distinguishes_preload_admission_from_tier_and_prior_warming() {
