@@ -612,6 +612,15 @@ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 static FEATURES: AtomicU64 = AtomicU64::new(0);
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the planes over the picture still match those copies were made
+/// for, without collecting the current planes' keys.
+fn same_over(
+    made_for: &[((u64, u32, i32), DXGI_FORMAT)],
+    now: impl ExactSizeIterator<Item = ((u64, u32, i32), DXGI_FORMAT)>,
+) -> bool {
+    made_for.len() == now.len() && made_for.iter().copied().eq(now)
+}
+
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
     // SAFETY: a live resource.
     let desc = unsafe { texture.GetDesc() };
@@ -1394,8 +1403,7 @@ impl Presenting {
         if let Some(p) = &self.pictures
             && p.made_for == key
             && p.generated.len() == count
-            && p.over_for.len() == over.len()
-            && p.over_for.iter().copied().eq(over.iter().map(|(plane, viewed)| (describe(&plane.texture).1, *viewed)))
+            && same_over(&p.over_for, over.iter().map(|(plane, viewed)| (describe(&plane.texture).1, *viewed)))
         {
             return Some(p.clone());
         }
@@ -1730,6 +1738,11 @@ pub(crate) fn present(
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
             if let Some(feature) = &feature {
+                // FSR writes one generated frame per dispatch (fsrfg's
+                // OUTPUTS); any other generated textures are never written
+                // and stay in PICTURE_REST, so only this one is transitioned.
+                // Revisit with multi-output FSR.
+                debug_assert_eq!(crate::fsrfg::OUTPUTS, 1);
                 let output = &pictures.generated[0];
                 list.ResourceBarrier(&[transition(output, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
                 let [right, up, forward, position] = view.axes();
@@ -2433,6 +2446,19 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn overlay_copies_follow_plane_count_size_and_viewed_format() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB};
+        let a = ((1920, 1080, 28), DXGI_FORMAT_R8G8B8A8_UNORM);
+        let made = [a];
+        assert!(super::same_over(&made, [a].into_iter()));
+        assert!(super::same_over(&[], [].into_iter()));
+        assert!(!super::same_over(&made, [].into_iter()));
+        assert!(!super::same_over(&made, [a, a].into_iter()));
+        assert!(!super::same_over(&made, [((1920, 1080, 28), DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)].into_iter()));
+        assert!(!super::same_over(&made, [((2560, 1080, 28), DXGI_FORMAT_R8G8B8A8_UNORM)].into_iter()));
+    }
+
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
 
     #[test]
