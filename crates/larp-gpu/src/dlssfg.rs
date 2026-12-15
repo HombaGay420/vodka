@@ -1463,12 +1463,35 @@ impl Hold {
         self.left -= 1;
         true
     }
+
+    /// A title frame presented with frame generation off: no hold runs on, and none starts
+    /// when it is turned on later in the world (only after a new stretch without inputs).
+    fn off(&mut self) {
+        *self = Hold { gap: 0, left: 0 };
+    }
 }
 
 /// `LARP_FSR_FG_HOLD_FRAMES`: a number of frames, `0` off; anything else (or unset) is the
 /// default, 120 on an AMD host and 0 elsewhere.
 fn hold_frames(asked: Option<&str>, amd: bool) -> u64 {
     asked.and_then(|v| v.trim().parse().ok()).unwrap_or(if amd { 120 } else { 0 })
+}
+
+static HOLD_STATE: Mutex<Hold> = Mutex::new(Hold::START);
+
+/// The `LARP_FSR_FG_HOLD_FRAMES` frame count, read once.
+fn start_hold_frames() -> u64 {
+    static FRAMES: OnceLock<u64> = OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        hold_frames(std::env::var("LARP_FSR_FG_HOLD_FRAMES").ok().as_deref(), larp_shader::emit::host_is_amd())
+    })
+}
+
+/// A title frame presented with frame generation off ([`Hold::off`]).
+fn start_hold_off() {
+    if start_hold_frames() > 0 {
+        HOLD_STATE.lock().unwrap_or_else(|e| e.into_inner()).off();
+    }
 }
 
 /// Whether FSR frame generation stands aside on this title frame (`inputs`: the frame has
@@ -1484,23 +1507,19 @@ fn hold_frames(asked: Option<&str>, amd: bool) -> u64 {
 /// frames does the same by itself: the frames are presented as they are, then the context
 /// is made and generation starts.
 fn start_held(inputs: bool) -> bool {
-    static FRAMES: OnceLock<u64> = OnceLock::new();
-    let frames = *FRAMES.get_or_init(|| {
-        let n = hold_frames(std::env::var("LARP_FSR_FG_HOLD_FRAMES").ok().as_deref(), larp_shader::emit::host_is_amd());
-        if n > 0 {
-            tracing::info!(
-                frames = n,
-                "FSR frame generation: held back for the first frames of the world after start or a loading \
-                 screen (LARP_FSR_FG_HOLD_FRAMES=0 turns this off)"
-            );
-        }
-        n
-    });
+    let frames = start_hold_frames();
     if frames == 0 {
         return false;
     }
-    static STATE: Mutex<Hold> = Mutex::new(Hold::START);
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            frames,
+            "FSR frame generation: held back for the first frames of the world after start or a loading \
+             screen (LARP_FSR_FG_HOLD_FRAMES=0 turns this off)"
+        );
+    });
+    let mut state = HOLD_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let was = state.left;
     let held = state.step(inputs, frames);
     if held && was == 0 {
@@ -1687,6 +1706,8 @@ pub(crate) fn present(
     let mut presenting = held(&PRESENTING);
     if target.1 == 0 && generated_each() == 0 {
         drop_finished(&mut presenting);
+        // Turned on later in the world, frame generation is not held back (#3140).
+        start_hold_off();
         return false;
     }
     let _zone = larp_tracy::zone!("frame generation: present");
@@ -2792,6 +2813,20 @@ mod start_hold_tests {
     fn run(frames: impl IntoIterator<Item = bool>, n: u64) -> Vec<bool> {
         let mut hold = Hold::START;
         frames.into_iter().map(|inputs| hold.step(inputs, n)).collect()
+    }
+
+    #[test]
+    fn frames_with_generation_off_start_no_hold_when_it_is_turned_on() {
+        let mut hold = Hold::START;
+        for _ in 0..10 {
+            hold.off();
+        }
+        assert!(!hold.step(true, 120), "turned on in the world: not held");
+        // A loading screen after that holds again.
+        for _ in 0..=HOLD_GAP {
+            assert!(!hold.step(false, 120));
+        }
+        assert!(hold.step(true, 120));
     }
 
     #[test]
