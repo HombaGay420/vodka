@@ -2768,7 +2768,7 @@ enum WorkerPolicy {
     Default,
     // More than eight concurrent jobs can crash the AMD compiler (larp #208).
     Amd,
-    Balanced(usize),
+    Balanced,
 }
 
 fn worker_limits(logical: usize, ram_gib: Option<u64>, asked: Option<usize>, policy: WorkerPolicy) -> (usize, usize) {
@@ -2778,16 +2778,18 @@ fn worker_limits(logical: usize, ram_gib: Option<u64>, asked: Option<usize>, pol
     let cap = match policy {
         WorkerPolicy::Default => usize::MAX,
         WorkerPolicy::Amd => 8,
-        WorkerPolicy::Balanced(cores) => {
-            // One worker per core plus half the extra SMT contexts.
-            let cpu = cores + logical.saturating_sub(cores) / 2;
-            // Keep the small-memory tiers. Budget 3 GiB installed per
-            // worker above 32 GiB, then fit to actual free RAM as usual.
+        WorkerPolicy::Balanced => {
+            // One worker per logical processor, SMT included. On an RX 7800 XT
+            // with a 12C/24T CPU and 64 GB, cold compiles measured 5.4/s at 8
+            // workers, 6.1/s at 12, 7.1/s at 18 and 8.0/s at 24, with no device
+            // removal and the same peak RAM at 18 and 24 (#2089).
+            // Keep the small-memory tiers; above 32 GiB, fit_to_free_ram
+            // still caps the count by the RAM that is actually free.
             let memory = match ram_gib {
-                Some(gib) if gib > 32 => (gib / 3).min(24) as usize,
+                Some(gib) if gib > 32 => 24,
                 _ => memory_cap(ram_gib),
             };
-            let n = cpu.min(logical).min(memory).max(1);
+            let n = logical.min(memory).max(1);
             return (n, n);
         }
     };
@@ -2839,21 +2841,22 @@ fn worker_plan(
     }
 }
 
-fn automatic_workers(amd: bool, device: u32, cores: Option<usize>) -> WorkerPolicy {
+fn automatic_workers(amd: bool, device: u32, topology_known: bool) -> WorkerPolicy {
     // Only known RDNA 3 GPUs leave the eight-job AMD compiler limit, and only
     // with a known CPU topology. Unknown and older AMD GPUs keep that limit;
     // every other GPU keeps the default sizing, including its larger count
     // while the title menu is held.
-    match (amd, cores) {
+    match (amd, topology_known) {
         (false, _) => WorkerPolicy::Default,
-        (true, Some(cores)) if is_rdna3_device(device) => WorkerPolicy::Balanced(cores),
+        (true, true) if is_rdna3_device(device) => WorkerPolicy::Balanced,
         (true, _) => WorkerPolicy::Amd,
     }
 }
 
 /// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
 /// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
-/// Without an override, use core + half-SMT sizing where topology is known.
+/// Without an override, known RDNA 3 GPUs use one worker per logical processor
+/// where the CPU topology is known.
 fn worker_count() -> WorkerPlan {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
@@ -2876,7 +2879,7 @@ fn worker_count() -> WorkerPlan {
         automatic_workers(
             larp_shader::emit::host_is_amd(),
             GLASS.device.load(Ordering::Relaxed),
-            physical_cores(logical),
+            physical_cores(logical).is_some(),
         )
     };
     let avail_phys = memory_status().map(|m| m.ull_avail_phys);
@@ -3872,31 +3875,32 @@ mod tests {
 
     #[test]
     fn automatic_pipeline_workers_use_topology_without_an_override() {
-        let limits = |amd, device, cores| {
-            worker_limits(24, Some(63), None, automatic_workers(amd, device, cores))
+        let limits = |amd, device, known| {
+            worker_limits(24, Some(63), None, automatic_workers(amd, device, known))
         };
-        assert_eq!(limits(true, 0x747E, Some(12)), (18, 18));
-        assert_eq!(limits(true, 0x747E, None), (8, 8));
-        assert_eq!(limits(true, 0, Some(12)), (8, 8));
+        assert_eq!(limits(true, 0x747E, true), (24, 24));
+        assert_eq!(limits(true, 0x747E, false), (8, 8));
+        assert_eq!(limits(true, 0, true), (8, 8));
         // Other GPUs keep the default sizing whatever the topology or device ID.
-        for (device, cores) in [(0, Some(12)), (0, None), (0x747E, Some(12))] {
-            assert!(matches!(automatic_workers(false, device, cores), WorkerPolicy::Default));
+        for (device, known) in [(0, true), (0, false), (0x747E, true)] {
+            assert!(matches!(automatic_workers(false, device, known), WorkerPolicy::Default));
         }
-        assert_eq!(limits(false, 0, Some(12)), worker_limits(24, Some(63), None, WorkerPolicy::Default));
-        assert_eq!(limits(false, 0, None), (16, 16));
+        assert_eq!(limits(false, 0, true), worker_limits(24, Some(63), None, WorkerPolicy::Default));
+        assert_eq!(limits(false, 0, false), (16, 16));
     }
 
     #[test]
     fn balanced_workers_respect_cpu_and_memory_limits() {
-        let limits = |cpu, cores, ram| worker_limits(cpu, Some(ram), None, WorkerPolicy::Balanced(cores));
-        assert_eq!(limits(1, 1, 63), (1, 1));
-        assert_eq!(limits(12, 12, 63), (12, 12));
-        assert_eq!(limits(24, 12, 63), (18, 18));
-        assert_eq!(limits(24, 16, 63), (20, 20));
-        assert_eq!(limits(24, 12, 31), (8, 8));
-        assert_eq!(limits(64, 32, 127), (24, 24));
-        let plan = worker_plan(24, Some(63), None, WorkerPolicy::Balanced(12), Some(6 * GIB), Some(3), true);
-        assert_eq!(plan, WorkerPlan { steady: 3, initial: 4, spawn: 18 });
+        let limits = |cpu, ram| worker_limits(cpu, Some(ram), None, WorkerPolicy::Balanced);
+        assert_eq!(limits(1, 63), (1, 1));
+        assert_eq!(limits(12, 63), (12, 12));
+        assert_eq!(limits(24, 63), (24, 24));
+        assert_eq!(limits(24, 31), (8, 8));
+        assert_eq!(limits(16, 24), (6, 6));
+        assert_eq!(limits(64, 127), (24, 24));
+        // Low free RAM still limits the running count.
+        let plan = worker_plan(24, Some(63), None, WorkerPolicy::Balanced, Some(6 * GIB), Some(3), true);
+        assert_eq!(plan, WorkerPlan { steady: 3, initial: 4, spawn: 24 });
     }
 
     #[test]
