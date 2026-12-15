@@ -280,16 +280,6 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
     let sens = sensitivity.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(DEFAULT_SENS).clamp(0.00005, 0.05);
     SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
     INVERT_Y.store(invert_y, Ordering::Relaxed);
-    if scope_precision_requested() {
-        // SAFETY: the caller's promise; `redirect_call` checks the call first.
-        match unsafe { callhook::redirect_call(base + VIEWPORT_CALL, base + VIEWPORT_FROM_FRAME, viewport_from_frame) } {
-            Ok(()) => {
-                SCOPE_PRECISION.store(true, Ordering::Release);
-                tracing::info!("mouse aiming: scope precision on (LARP_SCOPE_PRECISION=1)");
-            }
-            Err(error) => tracing::warn!(%error, "mouse aiming: scope precision off, camera FOV unavailable"),
-        }
-    }
     let stub = match callhook::after_stub(look_returned) {
         Ok(stub) => stub,
         Err(e) => {
@@ -308,6 +298,17 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
                 invert_y,
                 "mouse aiming: 1:1 through the title's look (released on its menus, F10 and the weapon wheel)"
             );
+            if scope_precision_requested() {
+                // Only once the look hook is in, so a failed install leaves no viewport hook.
+                // SAFETY: the caller's promise; `redirect_call` checks the call first.
+                match unsafe { callhook::redirect_call(base + VIEWPORT_CALL, base + VIEWPORT_FROM_FRAME, viewport_from_frame) } {
+                    Ok(()) => {
+                        SCOPE_PRECISION.store(true, Ordering::Release);
+                        tracing::info!("mouse aiming: scope precision on (LARP_SCOPE_PRECISION=1)");
+                    }
+                    Err(error) => tracing::warn!(%error, "mouse aiming: scope precision off, camera FOV unavailable"),
+                }
+            }
             start_raw_input_thread();
             // SAFETY: as this function.
             if menus {
