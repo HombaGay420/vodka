@@ -2133,9 +2133,11 @@ fn stalled_jobs(
 fn report_stall(waiting: u64, finished: u64) -> bool {
     if waiting > STALLED_TAIL as u64 {
         // A large backlog (#1142) says little about which jobs are active.
-        // Avoid both the shared map scan and the driver registry lock.
+        // Skip the shared map scan; the driver snapshot only tries its lock
+        // once and copies at most four calls (#2774).
         tracing::warn!(
             waiting, finished,
+            driver = %super::blobs::stall_note(),
             workers = WORKERS.load(Ordering::Relaxed),
             workers_making = BUSY.load(Ordering::Relaxed),
             title_threads_making = HERE_NOW.load(Ordering::Relaxed),
