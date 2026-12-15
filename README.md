@@ -75,14 +75,9 @@ $env:LARP_FRAME_RATE = '60'
 
 Run `.\vodka.exe config` to see the active data and cache paths. On Windows they default to `%LOCALAPPDATA%\larp\data` and `%LOCALAPPDATA%\larp\cache`. If a `data` or `cache` folder already exists beside `vodka.exe`, as in a portable installation, that folder is used instead, and the launcher picks it up on first run too. Set `LARP_DATA_DIR` and `LARP_CACHE_DIR` to use other locations outside the source checkout.
 
-### DLSS 5 Neural Rendering availability
+### DLSS 5 Neural Rendering
 
-Neural Rendering is experimental and off by default. It requires native Windows, an active upscaler and a GPU identified as **GeForce RTX 20, 30, 40 or 50 series**. Workstation models such as the RTX A4500 and RTX 4000 Ada Generation fail the model check before the runtime is probed. Installing openNR cannot enable them.
-
-VODKA rejects detected NVIDIA driver versions below **610.88**. NGX can also request a newer driver. If the option is unavailable, check the selected adapter and driver before using **System → Get Runtimes**.
-
-- GeForce RTX 50 requires the signed NVIDIA runtime and NGX feature support.
-- GeForce RTX 20/30/40 can also use the verified openNR compatibility runtime when the driver version can be confirmed.
+Neural Rendering is experimental and off by default. It requires native Windows, an active upscaler and a current NVIDIA driver. Use **Get Runtimes** to install the model. GeForce RTX 50 and recognized RTX PRO Blackwell workstation and laptop GPUs require a signed NVIDIA model and confirmation from NGX. GeForce RTX 20/30/40 and recognized RTX A-series and RTX Ada workstation and laptop GPUs prefer the signed model and can use the SHA-256-verified openNR fallback with driver 610.88 or newer. A model number alone, such as RTX 5000, does not identify the architecture.
 
 ### Native DLSS Frame Generation on RTX 20/30/40/50 (Built-in MFG-Unlocker)
 

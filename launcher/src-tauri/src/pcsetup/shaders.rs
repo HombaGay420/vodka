@@ -237,6 +237,28 @@ mod tests {
     }
 
     #[test]
+    fn bundled_warning_lists_only_files_still_missing_after_sidecar_repair() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("shader-replace");
+        fs::create_dir(&dir).unwrap();
+        let mut config = Config::default();
+        config.paths.shader_replace.clear();
+        let stem = "2dc364df5d3278b8.compute.";
+        fs::write(dir.join(format!("{stem}dxil")), b"fixture").unwrap();
+
+        let check = crate::pcsetup::check_shader_replace(&config, temp.path());
+        assert_eq!(check.status, Status::Warn);
+        assert!(check.fix.is_none());
+        let missing: Vec<_> = RELEASE_SHADERS
+            .iter()
+            .copied()
+            .filter(|name| !dir.join(name).is_file())
+            .collect();
+        assert!(!missing.iter().any(|name| name.starts_with(stem)));
+        assert!(check.detail.ends_with(&format!("Missing files: {}", missing.join(", "))));
+    }
+
+    #[test]
     fn partial_bundled_shaders_are_reported_without_a_cleanup_action() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("shader-replace");
