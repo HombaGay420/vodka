@@ -914,7 +914,40 @@ pub(crate) struct HostPipeline {
 /// stored as lowercase BLAKE3 prefixes by `shared_shader`.
 fn nvidia_lean_compute_guard(shaders: &[Arc<Shader>], host_nvidia: bool) -> bool {
     const SUN_TILE_HASHES: [&str; 2] = ["2f03a2df10503cef", "9991e29feaa26e3e"];
-    host_nvidia && matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
+    let [cs] = shaders else { return false };
+    if cs.stage != "compute" {
+        return false;
+    }
+    let hash = cs.hash.as_str();
+    (host_nvidia && SUN_TILE_HASHES.contains(&hash))
+        || (water_tile_guard_enabled() && WATER_TILE_HASHES.contains(&hash))
+        || extra_lean_hashes().iter().any(|h| h == hash)
+}
+
+/// Water tile list (`1aa247ed3653b616`) and the tiled local-light water
+/// transmission pass (`6f225b641c5b0708`, TV_Tiled_LocalLights). With promoted
+/// bindings these produce black, stair-stepped 16x16 tiles on ocean water on
+/// RDNA (#2516, #2783); `LARP_PROMOTE_BINDINGS=0` clears it. Build only these
+/// unpromoted. Opt out with `LARP_WATER_TILE_GUARD=0`.
+const WATER_TILE_HASHES: [&str; 2] = ["1aa247ed3653b616", "6f225b641c5b0708"];
+
+fn water_tile_guard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(std::env::var("LARP_WATER_TILE_GUARD").as_deref().map(str::trim),
+            Ok("0") | Ok("off") | Ok("false"))
+    })
+}
+
+/// Extra compute shader hashes (16 hex chars, comma separated) to build
+/// unpromoted: `LARP_LEAN_COMPUTE_HASHES=abcd...,1234...`.
+fn extra_lean_hashes() -> &'static [String] {
+    static H: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    H.get_or_init(|| {
+        std::env::var("LARP_LEAN_COMPUTE_HASHES")
+            .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect())
+            .unwrap_or_default()
+    })
 }
 
 /// Retry only an invalid layout that still has promotions to remove.
@@ -943,7 +976,7 @@ impl HostPipeline {
         if lean {
             static LOGGED: std::sync::Once = std::sync::Once::new();
             LOGGED.call_once(|| {
-                tracing::info!(?shaders, "v0.7.3 NVIDIA sun-tile guard active: using unpromoted bindings");
+                tracing::info!(?shaders, "sun-tile/water-tile guard active: using unpromoted bindings");
             });
         }
         Self::build(shaders, g, quad, false, lean)
@@ -2343,6 +2376,16 @@ mod tests {
             let shaders = [guard_shader("compute", hash)];
             assert!(nvidia_lean_compute_guard(&shaders, true));
             assert!(!nvidia_lean_compute_guard(&shaders, false));
+        }
+    }
+
+    #[test]
+    fn water_tile_compute_guard_applies_on_every_vendor() {
+        for hash in WATER_TILE_HASHES {
+            for nvidia in [false, true] {
+                assert!(nvidia_lean_compute_guard(&[guard_shader("compute", hash)], nvidia));
+                assert!(!nvidia_lean_compute_guard(&[guard_shader("pixel", hash)], nvidia));
+            }
         }
     }
 
