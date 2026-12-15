@@ -7166,26 +7166,6 @@ fn late_threads() {
 /// time flights have landed. Counted as a settle for `why`, and its time
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
-/// The oldest flight in the line, for a long wait's report: its queue, number,
-/// awaited and completed fence values, list count and the pipelines it ran.
-fn oldest_flight(line: &Line) -> Option<(usize, u64, u64, u64, usize, Vec<String>)> {
-    let f = line.line.iter().find_map(|item| match item {
-        Late::Run(f) => Some(f),
-        _ => None,
-    })?;
-    let mut pipelines: Vec<String> = f
-        .lists
-        .iter()
-        .flat_map(|l| {
-            l.host().pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.to_string()).collect::<Vec<_>>()
-        })
-        .collect();
-    pipelines.dedup();
-    // SAFETY: a plain query.
-    let completed = host().map_or(0, |host| unsafe { host.fences[f.queue].GetCompletedValue() });
-    Some((f.queue, f.number, f.fence, completed, f.lists.len(), pipelines))
-}
-
 fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let mut line = line();
     if done(&line) {
@@ -7200,22 +7180,16 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
     let waiting = std::time::Instant::now();
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
-    // What a long wait is behind (#1411): the oldest flight still in the line once the
-    // wait has lasted `LONG_WAIT_MS`. Looked up only then, so short waits cost nothing more.
-    let long = std::time::Duration::from_millis(cardwait::LONG_WAIT_MS);
-    let mut looked = false;
-    let mut oldest = None;
+    // What a long wait was behind (#1411): the flight in front on the wake
+    // where `done` turned true, i.e. the one whose landing ended the wait
+    // (flights land in order). Scalars only, no locks or allocations.
+    let mut front = None;
     while !done(&line) {
-        if !looked {
-            let left = long.saturating_sub(waiting.elapsed());
-            if left.is_zero() {
-                looked = true;
-                oldest = oldest_flight(&line);
-                continue;
-            }
-            line = LINE_LANDED.wait_timeout(line, left).unwrap_or_else(|e| e.into_inner()).0;
-            continue;
-        }
+        front = cardwait::front(line.line.iter().filter_map(|item| match item {
+            Late::Run(f) => Some((f.queue, f.number, f.fence, f.lists.len())),
+            _ => None,
+        }))
+        .or(front);
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
     drop(noted);
@@ -7224,7 +7198,9 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     stood(waiting);
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
-    if let Some((queue, flight, awaited, completed, lists, pipelines)) = &oldest {
+    if us / 1000 >= cardwait::LONG_WAIT_MS
+        && let Some((queue, flight, awaited, lists)) = front
+    {
         let why = match why {
             WHY_SYNC => "a synchronous settle",
             WHY_VALUE => "a value wait",
@@ -7235,17 +7211,11 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
             WHY_FENCE => "a title fence",
             _ => "flights to land",
         };
+        // SAFETY: a plain query.
+        let completed = host().map_or(0, |host| unsafe { host.fences[queue].GetCompletedValue() });
         cardwait::long_wait(
             us / 1000,
-            &cardwait::LongWait {
-                why,
-                queue: crate::queues::name(*queue),
-                flight: *flight,
-                awaited: *awaited,
-                completed: *completed,
-                lists: *lists,
-                pipelines,
-            },
+            &cardwait::LongWait { why, queue: crate::queues::name(queue), flight, awaited, completed, lists },
         );
     }
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);

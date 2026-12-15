@@ -103,25 +103,20 @@ pub(super) struct LongWait<'a> {
     pub awaited: u64,
     pub completed: u64,
     pub lists: usize,
-    pub pipelines: &'a [String],
 }
 
-/// The text of a long-wait line; pipelines are cut to a few so the line
-/// stays short.
+/// The first of `flights` (queue, number, awaited fence, lists), oldest
+/// first: the one a wait is behind until it lands.
+pub(super) fn front(
+    mut flights: impl Iterator<Item = (usize, u64, u64, usize)>,
+) -> Option<(usize, u64, u64, usize)> {
+    flights.next()
+}
+
+/// The text of a long-wait line.
 pub(super) fn describe_long(ms: u64, w: &LongWait<'_>) -> String {
-    const SHOWN: usize = 6;
-    let mut pipelines = w
-        .pipelines
-        .iter()
-        .take(SHOWN)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-    if w.pipelines.len() > SHOWN {
-        pipelines.push_str(&format!(", +{} more", w.pipelines.len() - SHOWN));
-    }
     format!(
-        "{ms} ms waiting for {} on the {} queue: flight {}, fence awaited {} completed {} ({} behind), {} lists, pipelines [{pipelines}]",
+        "{ms} ms waiting for {} on the {} queue: flight {}, fence awaited {} completed {} ({} behind), {} lists",
         w.why,
         w.queue,
         w.flight,
@@ -163,7 +158,6 @@ mod tests {
 
     #[test]
     fn describes_a_long_wait() {
-        let pipelines: Vec<String> = (0..8).map(|i| format!("p{i}")).collect();
         let w = LongWait {
             why: "a read back",
             queue: "compute",
@@ -171,12 +165,17 @@ mod tests {
             awaited: 100,
             completed: 97,
             lists: 3,
-            pipelines: &pipelines,
         };
         assert_eq!(
             describe_long(4184, &w),
-            "4184 ms waiting for a read back on the compute queue: flight 42, fence awaited 100 completed 97 (3 behind), 3 lists, pipelines [p0, p1, p2, p3, p4, p5, +2 more]"
+            "4184 ms waiting for a read back on the compute queue: flight 42, fence awaited 100 completed 97 (3 behind), 3 lists"
         );
+    }
+
+    #[test]
+    fn picks_the_front_flight() {
+        assert_eq!(front([(1, 7, 70, 2), (0, 8, 80, 1)].into_iter()), Some((1, 7, 70, 2)));
+        assert_eq!(front(std::iter::empty()), None);
     }
 
     #[test]
