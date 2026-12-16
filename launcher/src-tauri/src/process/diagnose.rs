@@ -49,7 +49,7 @@ pub(super) fn diagnose_exit(
     root: &Path,
     data_dir: &Path,
     vendor: Option<u32>,
-) -> (String, Option<StartupError>, Option<crash::Crash>) {
+) -> (String, Option<&'static str>, Option<StartupError>, Option<crash::Crash>) {
     let tail = crash_tail(report, root, data_dir);
     #[cfg(target_os = "linux")]
     {
@@ -57,6 +57,7 @@ pub(super) fn diagnose_exit(
         if let Some(signal) = report.exit.signal() {
             return (
                 format!("Linux runner terminated by signal {signal}"),
+                None,
                 None,
                 None,
             );
@@ -72,20 +73,19 @@ pub(super) fn diagnose_exit(
                 ),
                 None,
                 None,
+                None,
             );
         }
     }
     let code = guest_code(&tail).or_else(|| report.exit.code());
     let diagnostics = &report.diagnostics;
-    // Keep the original diagnosis in launcher.log even when the UI offers recovery.
-    let mut message = diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail);
-    if let Some(hint) = hardware_error_hint(code, crate::platform::recent_hardware_errors) {
-        message = hint.into();
-    }
+    let message = diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail);
+    // The caller keeps the original diagnosis in launcher.log and shows this hint instead.
+    let hardware_hint = hardware_error_hint(code, crate::platform::recent_hardware_errors);
     let startup = diagnostics.startup_error(kind, code, &tail);
     let crash = (kind == Kind::Play && !report.exit.success())
         .then(|| crash::classify(code, diagnostics, &tail, startup, vendor));
-    (message, startup, crash)
+    (message, hardware_hint, startup, crash)
 }
 
 /// Access violations and illegal instructions in the same day as WHEA-Logger

@@ -482,13 +482,13 @@ fn matching_crash_file_suppresses_plain_startup_recovery() {
         "unix time 16, process 42\nwindows commit limit reached",
     )
     .unwrap();
-    assert_eq!(diagnose().1, Some(StartupError::GameBuild));
+    assert_eq!(diagnose().2, Some(StartupError::GameBuild));
     fs::write(
         &log,
         "unix time 17, process 42\nwindows commit limit reached",
     )
     .unwrap();
-    let (message, hint, crash) = diagnose();
+    let (message, _, hint, crash) = diagnose();
     assert_eq!(crash.unwrap().id, "commit-limit");
     assert!(message.contains("os error 1455"));
     assert_eq!(hint, None);
@@ -641,7 +641,7 @@ fn play_removal_uses_only_a_fresh_matching_crash_record_without_a_stderr_fault()
         report
             .diagnostics
             .observe(Kind::Play, &stdout, &stdout.text.to_ascii_lowercase());
-        let (message, startup, _) =
+        let (message, _, startup, _) =
             diagnose_exit(Kind::Play, &report, Path::new(""), temp.path(), None);
         (message, startup)
     };
