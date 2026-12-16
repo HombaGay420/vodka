@@ -2157,9 +2157,10 @@ mod device_startup_tests {
         unsupported.missing_barriers = true;
         // The launcher recognises this by its start and the code at the end
         // (launcher/src-tauri/src/process/evidence.rs).
-        let message = unsupported.startup_message();
-        assert!(message.starts_with("VODKA requires Direct3D 12 enhanced barriers"), "{message}");
-        assert!(message.ends_with("(0x887A0004)"), "{message}");
+        assert_eq!(
+            unsupported.startup_message(),
+            "VODKA requires Direct3D 12 enhanced barriers, which this GPU driver does not expose. Update to the latest GPU driver; GPUs whose drivers lack them (e.g. AMD Polaris/RX 400/500) are not supported. (0x887A0004)"
+        );
         assert_eq!(
             failure(0x887e_0003).startup_message(),
             "The D3D12 SDK version configuration of the host exe is invalid. (0x887E0003)"
