@@ -861,3 +861,14 @@ fn panics_are_not_reported_as_vram_problems() {
     assert!(text.contains("opt.rs:4211"));
     assert!(!text.contains("VRAM"));
 }
+
+#[test]
+fn hardware_error_hint_needs_a_crash_code_and_logged_whea_errors() {
+    let access = Some(0xC000_0005_u32 as i32);
+    let illegal = Some(0xC000_001D_u32 as i32);
+    assert!(hardware_error_hint(access, || true).is_some_and(|m| m.contains("WHEA-Logger")));
+    assert!(hardware_error_hint(illegal, || true).is_some());
+    assert_eq!(hardware_error_hint(access, || false), None);
+    assert_eq!(hardware_error_hint(Some(0xC000_0409_u32 as i32), || panic!("not queried")), None);
+    assert_eq!(hardware_error_hint(None, || panic!("not queried")), None);
+}

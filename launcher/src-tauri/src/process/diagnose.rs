@@ -78,11 +78,25 @@ pub(super) fn diagnose_exit(
     let code = guest_code(&tail).or_else(|| report.exit.code());
     let diagnostics = &report.diagnostics;
     // Keep the original diagnosis in launcher.log even when the UI offers recovery.
-    let message = diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail);
+    let mut message = diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail);
+    if let Some(hint) = hardware_error_hint(code, crate::platform::recent_hardware_errors) {
+        message = hint.into();
+    }
     let startup = diagnostics.startup_error(kind, code, &tail);
     let crash = (kind == Kind::Play && !report.exit.success())
         .then(|| crash::classify(code, diagnostics, &tail, startup, vendor));
     (message, startup, crash)
+}
+
+/// Access violations and illegal instructions in the same day as WHEA-Logger
+/// CPU or RAM errors point at unstable hardware, not the GPU driver (#3505).
+pub(super) fn hardware_error_hint(
+    code: Option<i32>,
+    recent_errors: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    matches!(code.map(|c| c as u32), Some(0xC000_0005 | 0xC000_001D))
+        .then(recent_errors)?
+        .then_some("VODKA crashed and Windows logged CPU or RAM hardware errors (WHEA-Logger) today. An unstable CPU or RAM (overclock, XMP/EXPO, PBO) is the likely cause, not the GPU driver: reset the BIOS to defaults or lower the CPU clock, then try again. Details: PC Setup.")
 }
 
 /// VODKA stopped on an internal error of its own (a Rust panic). Those also
