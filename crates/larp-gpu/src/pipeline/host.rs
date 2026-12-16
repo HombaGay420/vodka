@@ -609,7 +609,7 @@ pub(crate) struct Stage {
     /// a pipeline that used a shader replacement (`Shader::unreplaced_translated`).
     pub(crate) fallback: bool,
     /// Whether it runs its translation with nothing promoted and no
-    /// replacement (`Shader::unpromoted_translated`) for the NVIDIA sun-tile
+    /// replacement (`Shader::unpromoted_translated`) for the sun-tile
     /// guard or a pipeline layout fallback.
     pub(crate) lean: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
@@ -909,19 +909,29 @@ pub(crate) struct HostPipeline {
 }
 
 /// The sun-tile depth pass and classifier can misclassify whole 16x16 tiles
-/// with promoted bindings on NVIDIA Ada. Select the unpromoted translation
-/// before building both the binding plan and the PSO. Shader hashes are
-/// stored as lowercase BLAKE3 prefixes by `shared_shader`.
-fn nvidia_lean_compute_guard(shaders: &[Arc<Shader>], host_nvidia: bool) -> bool {
+/// with promoted bindings across GPU vendors (#2206, #2436, #2516). Select
+/// the unpromoted translation before building both the binding plan and the
+/// PSO. Shader hashes are stored as lowercase BLAKE3 prefixes by
+/// `shared_shader`.
+fn sun_tile_lean_compute_guard(shaders: &[Arc<Shader>]) -> bool {
     const SUN_TILE_HASHES: [&str; 2] = ["2f03a2df10503cef", "9991e29feaa26e3e"];
     let [cs] = shaders else { return false };
     if cs.stage != "compute" {
         return false;
     }
     let hash = cs.hash.as_str();
-    (host_nvidia && SUN_TILE_HASHES.contains(&hash))
-        || (water_tile_guard_enabled() && WATER_TILE_HASHES.contains(&hash))
-        || extra_lean_hashes().iter().any(|h| h == hash)
+    SUN_TILE_HASHES.contains(&hash) || listed_lean_compute(hash, || crate::shader_replace::has(hash, "compute"))
+}
+
+/// Whether compute program `hash` is built lean through the water-tile guard
+/// or `LARP_LEAN_COMPUTE_HASHES`. Not when the program has an active
+/// replacement (`replaced`, asked only for a listed program): the lean build
+/// runs the unpromoted translation, which would leave the shipped replacement
+/// unused (#3090 review).
+fn listed_lean_compute(hash: &str, replaced: impl FnOnce() -> bool) -> bool {
+    let listed =
+        (water_tile_guard_enabled() && WATER_TILE_HASHES.contains(&hash)) || extra_lean_hashes().iter().any(|h| h == hash);
+    listed && !replaced()
 }
 
 /// Water tile list (`1aa247ed3653b616`) and the tiled local-light water
@@ -972,7 +982,7 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
-        let lean = nvidia_lean_compute_guard(shaders, larp_shader::emit::host_nvidia());
+        let lean = sun_tile_lean_compute_guard(shaders);
         if lean {
             static LOGGED: std::sync::Once = std::sync::Once::new();
             LOGGED.call_once(|| {
@@ -2371,33 +2381,37 @@ mod tests {
     }
 
     #[test]
-    fn sun_tile_compute_guard_only_applies_on_nvidia() {
+    fn sun_tile_compute_guard_applies_across_vendors() {
         for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
             let shaders = [guard_shader("compute", hash)];
-            assert!(nvidia_lean_compute_guard(&shaders, true));
-            assert!(!nvidia_lean_compute_guard(&shaders, false));
+            assert!(sun_tile_lean_compute_guard(&shaders));
         }
     }
 
     #[test]
     fn water_tile_compute_guard_applies_on_every_vendor() {
         for hash in WATER_TILE_HASHES {
-            for nvidia in [false, true] {
-                assert!(nvidia_lean_compute_guard(&[guard_shader("compute", hash)], nvidia));
-                assert!(!nvidia_lean_compute_guard(&[guard_shader("pixel", hash)], nvidia));
-            }
+            assert!(listed_lean_compute(hash, || false), "{hash}");
+            assert!(!sun_tile_lean_compute_guard(&[guard_shader("pixel", hash)]));
+        }
+    }
+
+    /// The lean build runs the unpromoted translation, which skips replacements: a guarded
+    /// program with an active replacement keeps it (`1aa247ed3653b616` ships one).
+    #[test]
+    fn water_tile_guard_leaves_replaced_programs_alone() {
+        for hash in WATER_TILE_HASHES {
+            assert!(!listed_lean_compute(hash, || true), "{hash}");
         }
     }
 
     #[test]
     fn sun_tile_compute_guard_excludes_other_pipelines() {
-        for nvidia in [false, true] {
-            let other = [guard_shader("compute", "2f03a2df10503cee")];
-            assert!(!nvidia_lean_compute_guard(&other, nvidia));
-            for stage in ["vertex", "pixel", "mesh"] {
-                for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
-                    assert!(!nvidia_lean_compute_guard(&[guard_shader(stage, hash)], nvidia));
-                }
+        let other = [guard_shader("compute", "2f03a2df10503cee")];
+        assert!(!sun_tile_lean_compute_guard(&other));
+        for stage in ["vertex", "pixel", "mesh"] {
+            for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
+                assert!(!sun_tile_lean_compute_guard(&[guard_shader(stage, hash)]));
             }
         }
     }
