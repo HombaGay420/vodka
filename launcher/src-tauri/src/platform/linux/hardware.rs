@@ -195,6 +195,7 @@ fn nvidia_card_beside_an_integrated_gpu_sets_the_vendor() {
         }
     }
     let mut h = Hardware {
+        arch: "unknown".into(),
         gpu: None,
         vendor_id: None,
         vram_bytes: None,
@@ -213,6 +214,9 @@ fn nvidia_card_beside_an_integrated_gpu_sets_the_vendor() {
         (h.vendor_id, h.vram_bytes),
         (Some(NVIDIA), Some(16303 << 20))
     );
+    // The architecture follows the NVIDIA card that was chosen, not the iGPU.
+    assert_eq!(h.arch, crate::hardware::architecture(Some("card2 NVIDIA GeForce RTX 5080")));
+    assert_ne!(h.arch, crate::hardware::architecture(Some("unknown")));
     assert!(h.gpu.unwrap().contains("card2 NVIDIA GeForce RTX 5080"));
 }
 
