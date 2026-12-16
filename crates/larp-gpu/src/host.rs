@@ -2155,7 +2155,11 @@ mod device_startup_tests {
         let mut unsupported = failure(0x887a_0004);
         assert_eq!(unsupported.startup_message(), "VODKA could not initialize Direct3D 12 (0x887A0004).");
         unsupported.missing_barriers = true;
-        assert!(unsupported.startup_message().starts_with("VODKA requires Direct3D 12 enhanced barriers"));
+        // The launcher recognises this by its start and the code at the end
+        // (launcher/src-tauri/src/process/evidence.rs).
+        let message = unsupported.startup_message();
+        assert!(message.starts_with("VODKA requires Direct3D 12 enhanced barriers"), "{message}");
+        assert!(message.ends_with("(0x887A0004)"), "{message}");
         assert_eq!(
             failure(0x887e_0003).startup_message(),
             "The D3D12 SDK version configuration of the host exe is invalid. (0x887E0003)"
