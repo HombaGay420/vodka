@@ -1839,11 +1839,11 @@ pub(crate) fn present(
                 give_up(generator, format_args!("{FAILURES_TO_GIVE_UP} generations failed in a row, the last: {why}"));
             }
         }
-        // The title's picture is in ours: shown from there, once.
+        // Try the kept picture. If we could not show it, the caller still
+        // owns the title's source and can use the normal presentation path.
         p.anew = true;
         p.earlier = None;
-        p.show(host, Shown::Kept);
-        return true;
+        return p.show(host, Shown::Kept);
     }
     p.failures = 0;
     p.anew = false;
