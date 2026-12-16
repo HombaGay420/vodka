@@ -497,11 +497,13 @@ pub(crate) fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
     Check::new("memory", title, status, notes.join(" "))
 }
 
-/// WHEA-Logger events that report CPU or memory hardware errors (corrected
-/// machine checks 17/18/19, corrected memory errors 47). Unstable CPUs and
-/// RAM (overclocks, XMP/EXPO, PBO) crash shader preparation and the game in
-/// drivers or ntdll, which looks like a GPU driver or VODKA crash (#3505).
-const WHEA_IDS: &[u32] = &[17, 18, 19, 47];
+/// WHEA-Logger events that report CPU or memory hardware errors (fatal
+/// machine check 18, corrected machine check 19, corrected memory error 47).
+/// Event 17 is left out: it is the generic corrected-error event, mostly
+/// PCI Express root port errors, which do not point at CPU or RAM. Unstable
+/// CPUs and RAM (overclocks, XMP/EXPO, PBO) crash shader preparation and the
+/// game in drivers or ntdll, which looks like a GPU driver or VODKA crash (#3505).
+const WHEA_IDS: &[u32] = &[18, 19, 47];
 pub(crate) const WHEA_DAYS: u64 = 7;
 
 /// Counts WHEA hardware-error events in `wevtutil qe /f:xml` output. The XML
@@ -684,10 +686,10 @@ mod tests {
     #[test]
     fn whea_count_reads_cpu_and_memory_error_ids_from_xml() {
         let event = |id: &str| format!("<Event><System><Provider Name='Microsoft-Windows-WHEA-Logger'/><EventID{id}</EventID></System></Event>");
-        let xml = [">19", ">19", " Qualifiers='0'>17", ">47", ">18", ">46", ">x"]
+        let xml = [">19", " Qualifiers='0'>19", ">17", ">47", ">18", ">46", ">x"]
             .map(event)
             .concat();
-        assert_eq!(whea_count(&xml), 5);
+        assert_eq!(whea_count(&xml), 4);
         assert_eq!(whea_count(""), 0);
     }
 
