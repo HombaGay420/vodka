@@ -91,6 +91,14 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> usize {
     {
         hardware.vendor_id = Some(vendor);
         hardware.vram_bytes = vram;
+        // The architecture of the card chosen above (main names it for a single card).
+        let chosen = cards
+            .iter()
+            .filter(|(_, _, v, _)| *v == Some(vendor))
+            .find(|(_, _, _, card_vram)| vram.is_none() || *card_vram == vram);
+        if let Some((name, ..)) = chosen {
+            hardware.arch = crate::hardware::architecture(Some(name.as_str()));
+        }
     }
     if !cards.is_empty() {
         cards.sort();
@@ -213,6 +221,7 @@ fn linux_facts_skip_connectors_and_exclude_unrelated_device_fields() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let mut hw = Hardware {
+        arch: "unknown".into(),
         gpu: None,
         vendor_id: None,
         vram_bytes: None,
@@ -246,6 +255,7 @@ fn linux_facts_skip_connectors_and_exclude_unrelated_device_fields() {
 #[cfg(target_os = "linux")]
 fn probe() -> (Hardware, usize) {
     let mut hardware = Hardware {
+        arch: "unknown".into(),
         driver: None,
         gpu: None,
         vendor_id: None,
@@ -308,6 +318,7 @@ fn vram_is_correlated_by_pci_address() {
     )
     .unwrap();
     let mut h = Hardware {
+        arch: "unknown".into(),
         gpu: None,
         vendor_id: None,
         vram_bytes: None,
