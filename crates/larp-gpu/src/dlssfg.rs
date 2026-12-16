@@ -2486,6 +2486,18 @@ mod tests {
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
 
     #[test]
+    fn off_hold_counts_down_each_present_and_stops_at_zero() {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        let left = AtomicU32::new(super::SL_OFF_HOLD);
+        for _ in 0..super::SL_OFF_HOLD {
+            assert!(super::take_off_hold(&left));
+        }
+        assert_eq!(left.load(Relaxed), 0);
+        assert!(!super::take_off_hold(&left));
+        assert_eq!(left.load(Relaxed), 0);
+    }
+
+    #[test]
     fn guide_copy_brackets_queue_specific_srvs_on_the_recording_list() {
         use crate::barriers::{ACCESS_SHADER_RESOURCE, holds, resolve_subresource_layout};
         let shape = [2, 2, 2];
