@@ -248,6 +248,23 @@ fn with_profile_retry<T, E: std::fmt::Display>(
     }
 }
 
+// WebView2 can reject a hidden window with an invalid handle (#1301).
+// Check the manager after failure, since creation can register the window
+// before returning an error. Both paths use the same saved placement below.
+#[cfg(any(windows, test))]
+fn build_windows_webview<T, E: std::fmt::Display>(
+    mut build: impl FnMut(bool) -> Result<T, E>,
+    main_exists: impl FnOnce() -> bool,
+) -> Result<T, E> {
+    match build(false) {
+        Err(error) if !main_exists() => {
+            eprintln!("Creating the hidden launcher window failed, retrying visible: {error}");
+            build(true)
+        }
+        result => result,
+    }
+}
+
 pub fn open(app: &AppHandle) -> anyhow::Result<()> {
     // A failed show can leave a fully initialized hidden webview. Retry it
     // without attempting to create a second window with the same label.
@@ -276,22 +293,25 @@ pub fn open(app: &AppHandle) -> anyhow::Result<()> {
         )
     });
 
-    let webview = tauri::WebviewWindowBuilder::from_config(app, config)?
-        .data_directory(webview_directory(base)?)
-        .visible(false)
-        .build();
+    let directory = webview_directory(base)?;
+    let build_in = |dir: std::path::PathBuf, visible: bool| {
+        tauri::WebviewWindowBuilder::from_config(app, config)?
+            .data_directory(dir)
+            .visible(visible)
+            .build()
+    };
+    // Main's hidden-then-visible retry (#1301) inside this branch's profile retry.
     #[cfg(windows)]
     let webview = with_profile_retry(
         base,
-        webview,
+        build_windows_webview(|visible| build_in(directory.clone(), visible), || app.get_webview_window("main").is_some()),
         || app.get_webview_window("main").is_none() && tauri::webview_version().is_ok(),
         |profile| {
-            tauri::WebviewWindowBuilder::from_config(app, config)?
-                .data_directory(profile)
-                .visible(false)
-                .build()
+            build_windows_webview(|visible| build_in(profile.clone(), visible), || app.get_webview_window("main").is_some())
         },
     );
+    #[cfg(not(windows))]
+    let webview = build_in(directory, false);
     #[cfg(target_os = "linux")]
     let webview = webview.map_err(|e| anyhow::anyhow!(
         "Cannot create the launcher window. Check WebKitGTK 4.1 and your desktop session. You can also use linux/run.sh. {e}"
@@ -370,6 +390,44 @@ mod tests {
             origin: PhysicalPosition::new(x, 40),
             size: PhysicalSize::new(width, 1000),
             scale: 1.,
+        }
+    }
+
+    #[test]
+    fn hidden_success_never_attempts_a_visible_window() {
+        let window = build_windows_webview(
+            |visible| {
+                assert!(!visible);
+                Ok::<_, &str>(42)
+            },
+            || panic!("only check for a partial window after failure"),
+        );
+        assert_eq!(window, Ok(42));
+    }
+
+    #[test]
+    fn failed_hidden_creation_retries_once_only_without_a_main_window() {
+        for (exists, persistent, expected) in [
+            (true, false, Err("hidden")),
+            (false, true, Err("visible")),
+            (false, false, Ok(42)),
+        ] {
+            let mut attempts = Vec::new();
+            let result = build_windows_webview(
+                |visible| {
+                    attempts.push(visible);
+                    if !visible {
+                        Err("hidden")
+                    } else if persistent {
+                        Err("visible")
+                    } else {
+                        Ok(42)
+                    }
+                },
+                || exists,
+            );
+            assert_eq!(result, expected);
+            assert_eq!(attempts, if exists { vec![false] } else { vec![false, true] });
         }
     }
 
