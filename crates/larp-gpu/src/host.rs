@@ -18276,25 +18276,31 @@ impl Host {
 /// windows (a trainer's 1x1 menu or ESP overlay, #3989). The title's windows
 /// carry the property the HLE `CreateWindowEx` hook leaves on them
 /// (`larp.wndproc`), so those win; a window without it is only taken if it
-/// is plausibly a game window (not a tool window, not tiny).
+/// is plausibly a game window (not a tool window, not tiny), and only while
+/// the title has made no window at all: if its window exists but is not
+/// shown yet, a large mod window must not win the race, so the layer makes
+/// its own window instead, as it does without mods.
 fn title_window() -> Option<HWND> {
     #[derive(Default)]
     struct Found {
         title: Option<HWND>,
         other: Option<HWND>,
+        title_hidden: bool,
     }
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut process));
-            if process != windows::Win32::System::Threading::GetCurrentProcessId()
-                || !IsWindowVisible(hwnd).as_bool()
-            {
+            if process != windows::Win32::System::Threading::GetCurrentProcessId() {
                 return true.into();
             }
             let found = &mut *(found.0 as *mut Found);
             let hooked = !GetPropW(hwnd, w!("larp.wndproc")).0.is_null();
+            if !IsWindowVisible(hwnd).as_bool() {
+                found.title_hidden |= hooked;
+                return true.into();
+            }
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             let mut client = RECT::default();
             let _ = GetClientRect(hwnd, &mut client);
@@ -18317,10 +18323,22 @@ fn title_window() -> Option<HWND> {
     let mut found = Found::default();
     // SAFETY: the callback only writes `found`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
+    let chosen = pick_window(found.title, found.other, found.title_hidden);
     if found.title.is_none() && found.other.is_some() {
-        tracing::info!("swap chain: no window of the title's is shown yet; using another window of this process");
+        if chosen.is_some() {
+            tracing::info!("swap chain: the title made no window yet; using another window of this process");
+        } else {
+            tracing::info!("swap chain: the title's window is not shown yet; not using another window of this process");
+        }
     }
-    found.title.or(found.other)
+    chosen
+}
+
+/// The title's shown window, else another plausible window of this process,
+/// but only while the title has no window at all (`title_hidden`: it has one
+/// that is not shown yet).
+fn pick_window<T>(title: Option<T>, other: Option<T>, title_hidden: bool) -> Option<T> {
+    title.or(if title_hidden { None } else { other })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -18406,6 +18424,16 @@ mod window_close_tests {
             WindowCandidate::No
         );
         assert_eq!(window_candidate(false, 0, 2458, 1353), WindowCandidate::Other);
+    }
+
+    #[test]
+    fn a_mod_window_never_beats_a_title_window_not_shown_yet() {
+        // Review on #3996: the title's window exists but is not visible yet
+        // when the swap chain is made; a large mod window must not win.
+        assert_eq!(pick_window(None, Some(2), true), None);
+        assert_eq!(pick_window(None, Some(2), false), Some(2));
+        assert_eq!(pick_window(Some(1), Some(2), true), Some(1));
+        assert_eq!(pick_window::<u8>(None, None, false), None);
     }
 
     #[test]
