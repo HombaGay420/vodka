@@ -28,11 +28,33 @@ pub(super) fn latest_crash_record(text: &str, pid: u32, started: u64) -> Option<
                     reporter = Some((time, body));
                     None
                 }
-                Some((at, _)) if at.saturating_sub(time) > REPORTER_WINDOW.as_secs() => None,
-                _ => Some(body),
+                // Only the record just before the reporter's, an unhandled
+                // exception no later than it and inside the window, is the
+                // fault it reports. Anything else leaves the reporter's record.
+                Some((at, own)) => Some(
+                    if unhandled_fault(body)
+                        && at.checked_sub(time).is_some_and(|gap| gap <= REPORTER_WINDOW.as_secs())
+                    {
+                        body
+                    } else {
+                        own
+                    },
+                ),
+                None => Some(body),
             }
         })
         .or(reporter.map(|(_, body)| body))
+}
+
+fn unhandled_fault(body: &str) -> bool {
+    body.lines().next().is_some_and(|header| {
+        let header = header.trim();
+        !reporter_breakpoint(header)
+            && header
+                .strip_prefix("larp: ")
+                .unwrap_or(header)
+                .starts_with("unhandled exception ")
+    })
 }
 
 pub(super) fn crash_tail(report: &RunReport, root: &Path, data_dir: &Path) -> String {

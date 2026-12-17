@@ -51,8 +51,9 @@ pub(super) fn reporter_breakpoint(header: &str) -> bool {
         )
 }
 
-/// How long after a fault the reporter's breakpoint still belongs to it.
-pub(super) const REPORTER_WINDOW: Duration = Duration::from_secs(30);
+/// How long after a fault the reporter's breakpoint still belongs to it. The
+/// logs show 0 to 1 s; a later assert of the title's own is not the reporter's.
+pub(super) const REPORTER_WINDOW: Duration = Duration::from_secs(5);
 
 /// Only the loader's trapping policy emits this header (YCX81, #1327).
 pub(super) fn trapped_import(line: &str) -> Option<&str> {

@@ -951,3 +951,28 @@ fn crash_records_prefer_the_fault_before_the_reporters_breakpoint() {
     let later = format!("{log}unix time 1797364958, process 12792\nlarp: panic on thread \"main\": stopped\n");
     assert!(latest_crash_record(&later, 12792, 1797364900).unwrap().starts_with("larp: panic"));
 }
+
+#[test]
+fn crash_records_keep_the_reporter_unless_a_fault_just_precedes_it() {
+    let fault = "larp: unhandled exception 0xc0000005 at nvwgf2umx.dll+0x7e1f1d (read 0x1e71a63e0b0: nothing mapped there)";
+    let window = REPORTER_WINDOW.as_secs();
+    let log = |first: &str, at: u64| {
+        format!(
+            "unix time {at}, process 12792\n{first}\n  #0  x\n\
+             unix time 1797364960, process 12792\n{REPORTER}\n"
+        )
+    };
+    let picked = |first: &str, at: u64| {
+        latest_crash_record(&log(first, at), 12792, 1797364000).map(|r| r.lines().next().unwrap().to_owned())
+    };
+    let reporter = Some(REPORTER.to_owned());
+    // The window boundary is inclusive.
+    assert_eq!(picked(fault, 1797364960 - window), Some(fault.to_owned()));
+    assert_eq!(picked(fault, 1797364960 - window - 1), reporter);
+    // A record stamped after the reporter's is not the fault it reports.
+    assert_eq!(picked(fault, 1797364961), reporter);
+    // Neither is an earlier record of the same child that names no fault.
+    assert_eq!(picked("larp: host GPU failure: device removed", 1797364959), reporter);
+    assert_eq!(picked(&REPORTER.replace("unhandled", "first-chance"), 1797364959), reporter);
+    assert_eq!(picked(REPORTER, 1797364959), reporter);
+}
