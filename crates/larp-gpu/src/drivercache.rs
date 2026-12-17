@@ -1188,26 +1188,38 @@ mod tests {
 
     #[test]
     fn resolves_a_real_folder_through_a_junction() {
+        // Removes the junction itself first (never the target's contents through
+        // it), then the temp tree, even when an assert below fails.
+        struct Cleanup {
+            base: std::path::PathBuf,
+            link: std::path::PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir(&self.link);
+                let _ = std::fs::remove_dir_all(&self.base);
+            }
+        }
         let base = std::env::temp_dir().join(format!("larp-dxcache-{}", std::process::id()));
         let target = base.join("Target").join("DXCache");
         let link = base.join("Link");
+        let _cleanup = Cleanup { base: base.clone(), link: link.clone() };
         std::fs::create_dir_all(&target).unwrap();
         let made = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(&link)
             .arg(&target)
             .output()
-            .is_ok_and(|o| o.status.success());
-        if made {
-            let via_link = final_nt_path(&link).unwrap();
-            assert_eq!(via_link, final_nt_path(&target).unwrap());
-            assert!(via_link.ends_with("\\target\\dxcache\\"), "{via_link}");
-            // Removes only the junction itself, never the target's contents.
-            std::fs::remove_dir(&link).unwrap();
-        }
+            .expect("cmd /C mklink /J could not be started");
+        // A junction needs no admin rights; failing here means the test checked nothing.
+        assert!(
+            made.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&made.stdout)
+        );
+        let via_link = final_nt_path(&link).unwrap();
+        assert_eq!(via_link, final_nt_path(&target).unwrap());
+        assert!(via_link.ends_with("\\target\\dxcache\\"), "{via_link}");
         assert_eq!(final_nt_path(&base.join("missing")), None);
-        std::fs::remove_dir(&target).unwrap();
-        std::fs::remove_dir(base.join("Target")).unwrap();
-        std::fs::remove_dir(&base).unwrap();
     }
 }
