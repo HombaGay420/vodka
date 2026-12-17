@@ -323,9 +323,63 @@ fn end() {
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     larp_gpu::dlss::nr::clean_exit(0);
+    let clean = clean_exit(
+        std::env::var_os("LARP_CLEAN_EXIT").as_deref(),
+        on_wine(),
+        larp_gpu::streamline::active() || larp_gpu::dlssfg::running().is_some(),
+    );
     larp_core::logging::shutdown();
+    if clean {
+        // SAFETY: ends this process normally. Under Wine only this runs the
+        // host's exit handlers, where NVIDIA's driver commits its shader
+        // disk cache (#3842); `TerminateProcess` loses it every run.
+        unsafe { windows_sys::Win32::System::Threading::ExitProcess(0) };
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+}
+
+/// Whether `end` ends the process with `ExitProcess` (DLL teardown and,
+/// under Wine, the host's exit handlers) instead of `TerminateProcess`.
+/// `LARP_CLEAN_EXIT=1`/`0` decides; otherwise only under Wine, and not
+/// while frame generation runs (its threads must not see DLL teardown).
+fn clean_exit(env: Option<&std::ffi::OsStr>, wine: bool, frame_generation: bool) -> bool {
+    match env.and_then(|v| v.to_str()).map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => wine && !frame_generation,
+    }
+}
+
+/// Whether we run under Wine (ntdll exports `wine_get_version`).
+fn on_wine() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    // SAFETY: plain lookups in ntdll, always loaded.
+    unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+    }
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::clean_exit;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn clean_exit_only_under_wine_without_frame_generation() {
+        assert!(clean_exit(None, true, false));
+        assert!(!clean_exit(None, true, true));
+        assert!(!clean_exit(None, false, false));
+        assert!(!clean_exit(Some(OsStr::new("")), false, false));
+    }
+
+    #[test]
+    fn clean_exit_switch_overrides_the_default() {
+        assert!(clean_exit(Some(OsStr::new("1")), false, true));
+        assert!(!clean_exit(Some(OsStr::new("0")), true, false));
+        assert!(clean_exit(Some(OsStr::new("junk")), true, false));
+    }
 }
 
 pub(crate) fn module() -> HleModule {
