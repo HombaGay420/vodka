@@ -323,10 +323,17 @@ fn end() {
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     larp_gpu::dlss::nr::clean_exit(0);
-    let clean = clean_exit(
-        std::env::var_os("LARP_CLEAN_EXIT").as_deref(),
-        on_wine(),
-        larp_gpu::streamline::active() || larp_gpu::dlssfg::running().is_some(),
+    let switch = std::env::var_os("LARP_CLEAN_EXIT");
+    let wine = larp_gpu::on_wine();
+    let frame_generation = larp_gpu::streamline::active() || larp_gpu::dlssfg::running().is_some();
+    let clean = clean_exit(switch.as_deref(), wine, frame_generation);
+    tracing::info!(
+        clean,
+        wine,
+        frame_generation,
+        switch = ?switch,
+        "title: process ends with {}",
+        if clean { "ExitProcess" } else { "TerminateProcess" }
     );
     larp_core::logging::shutdown();
     if clean {
@@ -348,16 +355,6 @@ fn clean_exit(env: Option<&std::ffi::OsStr>, wine: bool, frame_generation: bool)
         Some("1") => true,
         Some("0") => false,
         _ => wine && !frame_generation,
-    }
-}
-
-/// Whether we run under Wine (ntdll exports `wine_get_version`).
-fn on_wine() -> bool {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-    // SAFETY: plain lookups in ntdll, always loaded.
-    unsafe {
-        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-        !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
     }
 }
 
