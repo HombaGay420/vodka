@@ -773,6 +773,20 @@ impl UpdateTarget<'_> {
     }
 }
 
+/// The same release as `info`, downloaded from GitHub's release pages. The
+/// size comes from the mirror's metadata, so leave it to GitHub's checksum.
+fn github_download(info: &UpdateInfo) -> UpdateInfo {
+    let base = format!("{}/download/v{}", Source::GitHub.page(), info.latest_version);
+    UpdateInfo {
+        asset_url: Some(format!("{base}/{ASSET_NAME}")),
+        asset_size: None,
+        checksums_url: Some(format!("{base}/{CHECKSUMS_NAME}")),
+        release_url: format!("{}/tag/v{}", Source::GitHub.page(), info.latest_version),
+        source: Source::GitHub.name().to_owned(),
+        ..info.clone()
+    }
+}
+
 /// Resolve the selected tag again. Only the official release hosts determine what to install.
 pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
     let mut info = match version {
@@ -817,6 +831,17 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
             info = mirror;
             package
         }
+        // The GitHub API failed the check (often its anonymous rate limit) and
+        // the mirror answered, but the mirror download failed. github.com's
+        // release downloads do not go through that API: fetch the same tag
+        // there, verified against GitHub's own checksums.
+        Err(mirror) if info.source == Source::Mirror.name() => {
+            let github = github_download(&info);
+            let package = download(&github)
+                .with_context(|| format!("git.gtahub.st download failed ({mirror:#}), then GitHub download failed"))?;
+            info = github;
+            package
+        }
         Err(error) => return Err(error),
     };
 
@@ -847,6 +872,39 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mirror_release_falls_back_to_github_downloads_of_the_same_tag() {
+        use super::*;
+        let mirror = UpdateInfo {
+            current_version: "0.7.6".to_owned(),
+            latest_version: "0.7.7".to_owned(),
+            update_available: true,
+            release_name: "v0.7.7".to_owned(),
+            release_url: format!("{}/tag/v0.7.7", Source::Mirror.page()),
+            notes: "notes".to_owned(),
+            asset_url: Some(format!("{}/download/v0.7.7/{ASSET_NAME}", Source::Mirror.page())),
+            asset_size: Some(1234),
+            checksums_url: Some(format!("{}/download/v0.7.7/{CHECKSUMS_NAME}", Source::Mirror.page())),
+            source: Source::Mirror.name().to_owned(),
+        };
+        let github = github_download(&mirror);
+        assert_eq!(
+            github.asset_url.as_deref(),
+            Some("https://github.com/skuza-oss/vodka/releases/download/v0.7.7/vodka-win64.zip")
+        );
+        assert_eq!(
+            github.checksums_url.as_deref(),
+            Some("https://github.com/skuza-oss/vodka/releases/download/v0.7.7/SHA256SUMS.txt")
+        );
+        assert!(allowed_update_url(github.asset_url.as_deref().unwrap()));
+        assert!(allowed_update_url(github.checksums_url.as_deref().unwrap()));
+        assert_eq!(github.release_url, "https://github.com/skuza-oss/vodka/releases/tag/v0.7.7");
+        assert_eq!(github.source, Source::GitHub.name());
+        assert_eq!(github.asset_size, None);
+        assert_eq!(github.latest_version, mirror.latest_version);
+        assert_eq!(github.notes, mirror.notes);
+    }
+
     #[test]
     fn retry_only_broken_download_connections_once() {
         use std::io::{Error, ErrorKind};
