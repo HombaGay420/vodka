@@ -212,8 +212,7 @@ struct Plan {
 /// tick already passed since the last one handed out ends on it at once,
 /// even when the title's time-out is shorter than the wait to the next tick
 /// (polls included). Without it, such a wait sleeps the time-out and the
-/// frame loses a whole extra tick. Proposed and tested by @iGlideForever
-/// (#4056).
+/// frame loses a whole extra tick. See #4056.
 fn catch_up() -> bool {
     static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ACTIVE.get_or_init(|| {
