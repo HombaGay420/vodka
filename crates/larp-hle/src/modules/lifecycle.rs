@@ -162,6 +162,16 @@ fn hook(hwnd: HWND) {
     }
 }
 
+/// A later subclass gets first refusal on cursor and mouse messages.
+/// Never splice it out or install our procedure again above it.
+pub(crate) fn title_subclassed(hwnd: HWND) -> bool {
+    // SAFETY: read-only queries on our foreground window.
+    unsafe {
+        !wm::GetPropW(hwnd, TITLE_PROC).is_null()
+            && wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC) != window_proc as *const () as isize
+    }
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -324,7 +334,7 @@ fn end() {
     larp_gpu::pipeline::save_pipeline_cache();
     larp_gpu::dlss::nr::clean_exit(0);
     let switch = std::env::var_os("LARP_CLEAN_EXIT");
-    let wine = larp_gpu::on_wine();
+    let wine = larp_gpu::runs_under_wine();
     let frame_generation = larp_gpu::streamline::active() || larp_gpu::dlssfg::running().is_some();
     let clean = clean_exit(switch.as_deref(), wine, frame_generation);
     tracing::info!(
