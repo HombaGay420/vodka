@@ -156,13 +156,16 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
         // recreate the metadata the promoted replacements need.
         let metadata_only = audit.missing.iter().all(|name| is_binding_metadata(name));
         let names = audit.missing.into_iter().collect::<Vec<_>>().join(", ");
+        // @HombaGay420 (#3806): identify the pack scanned for the selected runtime.
         if metadata_only {
             return Check::new(
                 "shaders",
                 title,
                 Status::Warn,
                 format!(
-                    "Incomplete shader binding metadata ({missing} missing). Extract shader-replace from the matching release archive. Prepare Shaders cannot recreate these files. Missing files: {names}"
+                    "Incomplete shader binding metadata ({missing} missing) in {}. Extract shader-replace from the matching release archive \
+                     next to the selected vodka.exe. Prepare Shaders cannot recreate these files. Missing files: {names}",
+                    dir.display()
                 ),
             );
         }
@@ -171,7 +174,9 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             title,
             Status::Warn,
             format!(
-                "Incomplete bundled shader pack ({missing} missing). Restore shader-replace from the matching VODKA release. Missing files: {names}"
+                "Incomplete bundled shader pack ({missing} missing) in {}. This is the shader-replace folder next to the selected vodka.exe: \
+                 restore it from the matching VODKA release, or select the vodka.exe of the new release in Settings → Launcher → Folders → VODKA core. Missing files: {names}",
+                dir.display()
             ),
         );
     }
@@ -234,6 +239,8 @@ mod tests {
             assert!(check.detail.contains("1 missing") && check.fix.is_none());
             assert!(check.detail.contains(name.as_str()));
             assert!(check.detail.contains("binding metadata"), "{}", check.detail);
+            // #3799: name the scanned folder, which follows the selected vodka.exe.
+            assert!(check.detail.contains(&dir.display().to_string()), "{}", check.detail);
             fs::write(dir.join(name), b"fixture").unwrap();
         }
     }
